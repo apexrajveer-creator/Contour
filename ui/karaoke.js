@@ -56,6 +56,14 @@ function buildNotes(hz, fps) {
   for (const n of notes) n.midi = Math.round(n.mid);
   return notes;
 }
+/** Credit for being this many cents from the melody: full within 80, fading to none at 250. */
+function credit(c) { return c <= 80 ? 1 : c <= 150 ? 1 - ((c - 80) / 70) * 0.6 : c <= 250 ? 0.4 * (1 - (c - 150) / 100) : 0; }
+/** The closest the voice comes to the melody within ±0.12 s (being a little early or late is fine). */
+function bestCents(hz, t) {
+  let best = Infinity;
+  for (const dt of [0, -0.06, 0.06, -0.12, 0.12]) { const ref = refAt(t + dt); if (ref > 0) best = Math.min(best, Math.abs(centsFolded(hz, ref))); }
+  return best;
+}
 function refAt(t) {
   if (!K.melody) return 0;
   const i = Math.round(t * K.fps);
@@ -88,16 +96,77 @@ function singRefresh() {
   $('sing-start').textContent = !S.source ? 'Start singing' : writing ? (LY.startLabel || 'Writing lyrics…') : !hasVocals() ? 'Prepare and sing' : failed ? 'Retry lyrics' : 'Start singing';
   $('sing-sub').textContent = K.key ? K.key : '';
 }
+/** Loudness of a stem per melody frame. */
+function frameRms(buf, fps, n) {
+  const x = buf.getChannelData(0), y = buf.numberOfChannels > 1 ? buf.getChannelData(1) : x, hop = buf.sampleRate / fps, out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * hop), b = Math.min(x.length, Math.floor((i + 1) * hop));
+    let s = 0, c = 0;
+    for (let j = a; j < b; j += 2) { const v = 0.5 * (x[j] + y[j]); s += v * v; c++; }
+    out[i] = c ? Math.sqrt(s / c) : 0;
+  }
+  return out;
+}
+/** Keep only the singing: instruments that leak into the vocal stem must not become notes.
+ *  1 · with lyrics, only notes inside sung lines (plus a small margin) count;
+ *  2 · notes where the vocal stem is very quiet (bleed), or (without lyrics) where the music is far
+ *      louder than the "voice", are dropped;
+ *  3 · blips under 0.12 s go, octave spikes fold back to the melody around them, and pitches outside a
+ *      human voice are ignored. */
+function cleanMelody(raw, fps) {
+  const n = raw.length, m = Float32Array.from(raw);
+  for (let i = 0; i < n; i++) if (m[i] > 0 && (m[i] < 65 || m[i] > 1100)) m[i] = 0;
+  const lines = LY.data && LY.data.for === S.source?.path ? LY.data.lines || [] : [];
+  if (lines.length) {
+    const keep = new Uint8Array(n);
+    for (const l of lines) keep.fill(1, Math.max(0, Math.floor((l.start - 0.25) * fps)), Math.min(n, Math.ceil((l.end + 0.35) * fps)));
+    for (let i = 0; i < n; i++) if (!keep[i]) m[i] = 0;
+  }
+  const voc = (track('vocals') || track('lead'))?.buffer, inst = track('instrumental')?.buffer;
+  if (voc) {
+    const v = frameRms(voc, fps, n), music = !lines.length && inst ? frameRms(inst, fps, n) : null;
+    const levels = []; for (let i = 0; i < n; i++) if (m[i] > 0) levels.push(v[i]);
+    levels.sort((a, b) => a - b);
+    const typical = levels.length ? levels[levels.length >> 1] : 0;
+    for (let i = 0; i < n; i++) {
+      if (!(m[i] > 0)) continue;
+      if (v[i] < typical * 0.22) m[i] = 0; // far quieter than the singing: bleed
+      else if (music && v[i] < music[i] * 0.3) m[i] = 0; // the music dwarfs it: an instrument
+    }
+  }
+  const minRun = Math.max(2, Math.round(0.12 * fps));
+  for (let i = 0; i < n;) {
+    if (!(m[i] > 0)) { i++; continue; }
+    let j = i; while (j < n && m[j] > 0) j++;
+    if (j - i < minRun) m.fill(0, i, j);
+    i = j;
+  }
+  const out = Float32Array.from(m), W = Math.round(0.25 * fps);
+  for (let i = 0; i < n; i++) {
+    if (!(m[i] > 0)) continue;
+    const near = []; for (let j = Math.max(0, i - W); j < Math.min(n, i + W); j++) if (m[j] > 0) near.push(m[j]);
+    near.sort((a, b) => a - b);
+    const c = 1200 * Math.log2(m[i] / near[near.length >> 1]);
+    if (Math.abs(c) > 900) out[i] = m[i] * Math.pow(2, -Math.round(c / 1200));
+  }
+  return out;
+}
+/** (Re)build the target melody and its notes from the raw one, e.g. once the lyrics arrive. */
+function refreshMelody() {
+  if (!K.rawMelody) return;
+  K.melody = cleanMelody(K.rawMelody, K.fps);
+  K.notes = buildNotes(K.melody, K.fps);
+  const mids = K.notes.map(n => n.midi).sort((a, b) => a - b);
+  const lo = mids.length ? mids[Math.floor(mids.length * 0.03)] : 55, hi = mids.length ? mids[Math.floor(mids.length * 0.97)] : 72;
+  K.low = Math.min(lo - 3, hi - 15); K.high = Math.max(hi + 3, K.low + 18);
+}
 async function loadMelody() {
   if (!hasVocals()) return false;
   if (K.melody && K.melodyFor === S.source?.path) return true;
   status('Reading the melody', 'busy');
   const m = await invoke('vocal_melody');
-  K.melody = Float32Array.from(m.hz); K.fps = m.fps; K.key = m.key; K.melodyFor = S.source?.path;
-  K.notes = buildNotes(K.melody, K.fps);
-  const mids = K.notes.map(n => n.midi).sort((a, b) => a - b);
-  const lo = mids.length ? mids[Math.floor(mids.length * 0.03)] : 55, hi = mids.length ? mids[Math.floor(mids.length * 0.97)] : 72;
-  K.low = Math.min(lo - 3, hi - 15); K.high = Math.max(hi + 3, K.low + 18);
+  K.rawMelody = Float32Array.from(m.hz); K.fps = m.fps; K.key = m.key; K.melodyFor = S.source?.path;
+  refreshMelody();
   status('Ready to sing');
   singRefresh();
   return true;
@@ -191,7 +260,7 @@ function singFrame(now) {
   if (ref > 0 && S.playing) {
     K.stats.total += dt;
     let good = 0;
-    if (hz > 0) { const c = Math.abs(centsFolded(hz, ref)); good = c <= 50 ? 1 : c <= 100 ? 0.5 : 0; }
+    if (hz > 0) good = credit(bestCents(hz, t));
     K.stats.on += good * dt;
     const note = K.notes.find(n => t >= n.start && t < n.end);
     if (note) { note.total += dt; note.hit += good * dt; }
@@ -204,7 +273,7 @@ function singFrame(now) {
     K.stats.notesDone++;
     if (n.hit / n.total >= 0.5) { K.stats.notesHit++; K.stats.streak++; K.stats.best = Math.max(K.stats.best, K.stats.streak); } else K.stats.streak = 0;
   }
-  if (ref > 0 && hz > 0) LY.good = Math.abs(centsFolded(hz, ref)) <= 50; else if (!(hz > 0)) LY.good = null;
+  if (ref > 0 && hz > 0) LY.good = bestCents(hz, t) <= 90; else if (!(hz > 0)) LY.good = null;
   updateLyrics(currentPos() - (ctx.outputLatency || 0));
   K.trail.push({ t, hz, ref });
   rateLines(t);
@@ -232,9 +301,9 @@ function drawSing(t) {
   g.font = '10px ' + getComputedStyle(document.body).fontFamily;
   for (let m = Math.ceil(K.low); m <= K.high; m++) {
     const y = Y(m);
-    g.fillStyle = m % 12 === 0 ? 'rgba(173,205,250,.10)' : 'rgba(173,205,250,.04)';
+    g.fillStyle = m % 12 === 0 ? lineA(.10) : lineA(.04);
     g.fillRect(0, Math.round(y), W, 1);
-    if (m % 12 === 0) { g.fillStyle = 'rgba(173,205,250,.35)'; g.fillText(`C${Math.floor(m / 12) - 1}`, 6, y - 3); }
+    if (m % 12 === 0) { g.fillStyle = lineA(.35); g.fillText(`C${Math.floor(m / 12) - 1}`, 6, y - 3); }
   }
   // the melody, as notes
   const h = Math.max(6, (H - 24) / (K.high - K.low) * 0.7);
@@ -243,13 +312,13 @@ function drawSing(t) {
     const xa = X(n.start), xb = X(n.end), y = Y(n.mid);
     const passed = n.done, ratio = n.total > 0 ? n.hit / n.total : 0;
     // hit: blue · missed: soft red · too short to score: neutral · upcoming / now: white
-    g.fillStyle = passed ? (n.total < 0.04 ? 'rgba(233,241,251,.12)' : ratio >= 0.5 ? 'rgba(141,184,240,.85)' : 'rgba(232,145,126,.35)') : n.start <= t ? 'rgba(233,241,251,.55)' : 'rgba(233,241,251,.18)';
+    g.fillStyle = passed ? (n.total < 0.04 ? 'rgba(233,241,251,.12)' : ratio >= 0.5 ? accA(.85) : 'rgba(232,145,126,.35)') : n.start <= t ? 'rgba(233,241,251,.55)' : 'rgba(233,241,251,.18)';
     roundRectPath(g, xa, y - h / 2, Math.max(2, xb - xa), h, h / 2);
     g.fill();
   }
   // your voice, folded into the melody's octave so it sits on the notes
   g.lineWidth = 3; g.lineCap = 'round'; g.lineJoin = 'round';
-  g.strokeStyle = '#8db8f0';
+  g.strokeStyle = ACCENT;
   g.beginPath();
   let pen = false, lastY = 0;
   for (const p of K.trail) {
@@ -419,7 +488,7 @@ function drawTune() {
   const g = c.getContext('2d');
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   const W = r.width, H = r.height, voiced = cv.sung.map((f, i) => (f > 0 ? i : -1)).filter(i => i >= 0);
-  if (!voiced.length) { g.fillStyle = 'rgba(173,205,250,.5)'; g.fillText('No singing detected in the take.', 12, 22); return; }
+  if (!voiced.length) { g.fillStyle = lineA(.5); g.fillText('No singing detected in the take.', 12, 22); return; }
   const i0 = Math.max(0, voiced[0] - 20), i1 = Math.min(cv.sung.length, voiced[voiced.length - 1] + 20);
   const ms = voiced.map(i => midiOf(cv.sung[i])).sort((a, b) => a - b);
   const lo = ms[Math.floor(ms.length * 0.02)] - 2, hi = ms[Math.floor(ms.length * 0.98)] + 2, span = Math.max(8, hi - lo);
@@ -442,7 +511,7 @@ function drawTune() {
   g.clearRect(0, 0, W, H);
   line(cv.target, 'rgba(233,241,251,.28)', 6, 0);
   line(cv.sung, 'rgba(232,145,126,.55)', 1.5, 0);
-  line(cv.tuned, '#8db8f0', 2, 6);
+  line(cv.tuned, ACCENT, 2, 6);
 }
 function openTune() {
   $('tune').hidden = false;
@@ -551,6 +620,7 @@ function renderLyrics() {
   LY.cur = -1;
   const has = !!LY.data?.lines?.length;
   $('sing-stage').classList.toggle('has-lyrics', has && LY.view === 'lyrics');
+  $('sing-stage').classList.toggle('is-party', typeof PARTY !== 'undefined' && PARTY.on && PARTY.singers.length > 0);
   $('sing-view').hidden = !has;
   if (!has) return;
   LY.items = lyricsItems(LY.data.lines);
@@ -560,6 +630,7 @@ function renderLyrics() {
     if (it.type === 'gap') el.innerHTML = '<i></i><i></i><i></i>';
     else {
       el.innerHTML = it.line.words.map(w => `<span class="w">${escapeHtml(w.text)}</span>`).join(' ');
+      if (typeof partyDecorate === 'function') partyDecorate(it, el);
       el.addEventListener('click', () => { if (!K.singing) seekTo(Math.max(0, it.start - 0.15)); });
     }
     it.el = el;
@@ -590,12 +661,13 @@ function updateLyrics(t) {
   }
   const it = LY.items[cur];
   if (it.type === 'line') {
-    const spans = it.el.children;
+    const spans = it.ws || (it.ws = it.el.querySelectorAll('.w'));
     it.line.words.forEach((w, k) => {
       const p = Math.max(0, Math.min(1, (t - w.start) / Math.max(0.05, w.end - w.start)));
       spans[k].style.setProperty('--p', `${(p * 100).toFixed(1)}%`);
       spans[k].classList.toggle('ly-on', p > 0 && t < it.end + 0.4);
     });
+    if (typeof partyTurn === 'function') partyTurn(t);
     it.el.classList.toggle('ly-good', K.singing && LY.good === true);
     it.el.classList.toggle('ly-bad', K.singing && LY.good === false);
   } else {
@@ -631,6 +703,7 @@ function rememberLyrics(data) {
 LY.running = false;
 LY.job = 0;
 function applyLyrics(data, final) {
+  setTimeout(() => { if (K.rawMelody && K.melodyFor === S.source?.path && !K.singing) refreshMelody(); }, 0); // lyrics tell the melody where the singing is
   const wasEmpty = !LY.data?.lines?.length;
   LY.data = { language: data.language, lines: data.lines, for: S.source?.path };
   lyricsStatus();
@@ -699,6 +772,7 @@ function autoLyrics() {
 }
 
 function lyricsStatus() {
+  if (typeof partySummary === 'function' && typeof PARTY !== 'undefined') partySummary(); // the party note follows the lyrics
   const n = LY.data?.lines?.length || 0;
   $('sing-lyrics-status').textContent = n ? `${n} lines${LY.data.language ? ' · ' + LY.data.language.toUpperCase() : ''}` : LY.failed ? "Couldn't write lyrics. Press Retry lyrics to try again." : (LY.data ? 'No singing found' : '');
   $('sing-lyrics-edit').hidden = !n;
@@ -723,6 +797,16 @@ function saveLyricsEditor() {
   $('lyrics-editor').hidden = true;
   lyricsStatus(); renderLyrics(); ContourProduct.changed();
 }
+// Close song: Sing goes back to its start screen, with lyrics, take and tuning cleared
+document.addEventListener('contour:closed', () => {
+  if (LY.running) invoke('cancel_lyrics').catch(() => {});
+  LY.job++; LY.running = false; LY.failed = false; LY.data = null;
+  K.active = false; K.listen = false; K.melody = null; K.lines = null;
+  if (typeof TUNE !== 'undefined') { TUNE.curves = null; $('tune').hidden = true; $('sing-tune').hidden = false; $('tune-score').textContent = ''; }
+  $('sing-stage').hidden = true; $('sing-results').hidden = true; $('sing-setup').hidden = false;
+  $('sing-lyrics-get').disabled = false;
+  renderLyrics(); lyricsStatus(); singRefresh();
+});
 $('sing-lyrics-get').onclick = getLyrics;
 $('sing-lyrics-edit').onclick = openLyricsEditor;
 $('ly-edit-save').onclick = saveLyricsEditor;
@@ -754,7 +838,7 @@ setInterval(() => {
 window.addEventListener('resize', () => { if (LY.data && S.mode === 'karaoke') renderLyrics(); });
 
 // ───────────────────────── scoring 2.0: a quiet rating per line ─────────────────────────
-const RATE = [['perfect', 'Perfect', 0.62], ['great', 'Great', 0.42], ['good', 'Good', 0.22]];
+const RATE = [['perfect', 'Perfect', 0.58], ['great', 'Great', 0.38], ['good', 'Good', 0.2]];
 /** The lines to rate: the lyrics' lines, or (without lyrics) the melody's phrases. */
 function scoringLines() {
   if (LY.data?.lines?.length) return LY.data.lines.map(l => ({ start: l.start, end: l.end }));
@@ -768,7 +852,7 @@ function scoringLines() {
   return out;
 }
 function resetLineScoring() {
-  K.lines = scoringLines().map(l => ({ ...l, score: null, rating: null }));
+  K.lines = scoringLines().map((l, i) => ({ ...l, score: null, rating: null, owner: typeof partOf === 'function' && LY.data?.lines?.length ? partOf(i) : null }));
   K.lineNext = 0; K.combo = 0; K.bestCombo = 0;
   $('sing-combo').textContent = ''; $('sing-combo').classList.remove('on');
   $('sing-rate-layer').innerHTML = '';
@@ -781,29 +865,31 @@ function rateLines(t) {
     for (const f of K.trail) {
       if (f.t < l.start || f.t > l.end || !(f.ref > 0)) continue;
       ref++;
-      if (f.hz > 0 && Math.abs(centsFolded(f.hz, f.ref)) <= 50) on++;
+      if (f.hz > 0) on += credit(bestCents(f.hz, f.t));
     }
     if (ref < 3) continue; // too little melody to judge
     l.score = on / ref;
     const r = RATE.find(x => l.score >= x[2]);
     l.rating = r ? r[0] : 'miss';
     if (r && r[0] !== 'good') { K.combo++; K.bestCombo = Math.max(K.bestCombo, K.combo); } else K.combo = 0;
-    if (r) showRating(r[0], r[1]); // misses pass silently
+    if (r) showRating(r[0], l.owner ? `${ownerName(l.owner)} · ${r[1]}` : r[1], l.owner ? ownerColor(l.owner) : null); // misses pass silently
     const c = $('sing-combo');
     c.textContent = K.combo >= 2 ? `×${K.combo}` : '';
     c.classList.toggle('on', K.combo >= 2);
   }
 }
-function showRating(kind, word) {
+function showRating(kind, word, color) {
   const el = document.createElement('span');
-  el.className = `sing-rate ${kind}`;
+  el.className = `sing-rate ${kind}${color ? ' owned' : ''}`;
+  if (color) el.style.setProperty('--owner', color);
   el.textContent = word;
   $('sing-rate-layer').append(el);
   el.addEventListener('animationend', () => el.remove());
 }
-const GRADES = [['S', 90], ['A', 80], ['B', 65], ['C', 50], ['D', 0]];
+const GRADES = [['S', 85], ['A', 72], ['B', 58], ['C', 42], ['D', 0]];
 /** Results: a soft grade, a slim timeline of every line, the counts, and the personal best. */
 function renderResultsDetail(acc) {
+  if (typeof renderPartyBoard === 'function') renderPartyBoard();
   const grade = GRADES.find(g => acc >= g[1])[0];
   $('sing-grade').textContent = grade;
   $('sing-grade').dataset.grade = grade;
@@ -829,3 +915,146 @@ function renderResultsDetail(acc) {
     best.classList.remove('new');
   }
 }
+
+// ───────────────────────── Party mode ─────────────────────────
+// Singers share one microphone. Each owns parts of the song (their lyrics take their colour); the
+// chorus (lines that repeat) is everyone together. Every line is graded for whoever sang it, and the
+// recording of the whole performance is the final product.
+const PARTY_COLORS = ['#4fd1c5', '#f27fa6', '#8fd07a', '#5cc8f2', '#f0806e', '#c8e86b'];
+const EVERYONE = 'all';
+const PARTY = { on: false, singers: [], parts: null, partsFor: '' };
+try { Object.assign(PARTY, JSON.parse(localStorage.getItem('contour.party.v1') || '{}'), { parts: null, partsFor: '' }); } catch { /* fresh */ }
+const partySave = () => { try { localStorage.setItem('contour.party.v1', JSON.stringify({ on: PARTY.on, singers: PARTY.singers })); } catch { /* fine */ } };
+const singer = id => PARTY.singers.find(s => s.id === id);
+const ownerColor = id => (id === EVERYONE ? '#e9f1fb' : singer(id)?.color || '#e9f1fb');
+const ownerName = id => (id === EVERYONE ? 'Everyone' : singer(id)?.name || 'Singer');
+const norm = t => t.toLowerCase().replace(/[^\p{L}\p{N}\s']/gu, ' ').split(/\s+/).filter(Boolean);
+/** Chorus lines: their words come back elsewhere in the song (at least 70% overlap). */
+function chorusLines(lines) {
+  const sets = lines.map(l => new Set(norm(l.text)));
+  return lines.map((l, i) => sets.some((s, j) => {
+    if (j === i || !s.size || !sets[i].size) return false;
+    let both = 0; for (const w of sets[i]) if (s.has(w)) both++;
+    return both / Math.max(sets[i].size, s.size) >= 0.7;
+  }));
+}
+/** Share the song out: the chorus to everyone, each verse stanza to the next singer (long ones split). */
+function autoParts() {
+  const lines = LY.data?.lines || [], n = lines.length, parts = new Array(n).fill(EVERYONE);
+  const ids = PARTY.singers.map(s => s.id);
+  if (!ids.length) return parts;
+  const chorus = chorusLines(lines);
+  let turn = 0, block = [];
+  const flush = () => {
+    if (!block.length) return;
+    const pieces = block.length > 4 ? [block.slice(0, Math.ceil(block.length / 2)), block.slice(Math.ceil(block.length / 2))] : [block];
+    for (const piece of pieces) { const who = ids[turn++ % ids.length]; for (const i of piece) parts[i] = who; }
+    block = [];
+  };
+  for (let i = 0; i < n; i++) {
+    const breath = i > 0 && lines[i].start - lines[i - 1].end > 3; // a long gap ends a stanza
+    if (chorus[i]) { flush(); continue; }
+    if (breath) flush();
+    block.push(i);
+  }
+  flush();
+  return parts;
+}
+/** The parts for this song (auto unless edited), always matching the current lyrics and singers. */
+function partsNow() {
+  const key = `${songKey()}|${LY.data?.lines?.length || 0}|${PARTY.singers.map(s => s.id).join(',')}`;
+  if (!PARTY.parts || PARTY.partsFor !== key) { PARTY.parts = autoParts(); PARTY.partsFor = key; }
+  return PARTY.parts;
+}
+const partOf = i => (PARTY.on && PARTY.singers.length ? partsNow()[i] ?? EVERYONE : null);
+
+/** Colour a lyric line for its singer, with a name tag where the singer changes. */
+function partyDecorate(it, el) {
+  const idx = LY.data.lines.indexOf(it.line);
+  const who = partOf(idx);
+  if (!who) { delete el.dataset.owner; return; }
+  el.dataset.owner = who;
+  el.style.setProperty('--owner', ownerColor(who));
+  const prev = idx > 0 ? partOf(idx - 1) : null;
+  if (prev !== who) el.insertAdjacentHTML('afterbegin', `<span class="ly-who" style="--owner:${ownerColor(who)}">${escapeHtml(ownerName(who))}</span>`);
+}
+/** Whose turn it is (and, just before a change, who's next). */
+function partyTurn(t) {
+  const el = $('sing-turn');
+  if (!PARTY.on || !PARTY.singers.length || !K.singing || !LY.data?.lines?.length) { el.hidden = true; return; }
+  const lines = LY.data.lines;
+  let i = lines.findIndex(l => t < l.end + 0.2);
+  if (i < 0) { el.hidden = true; return; }
+  const who = partOf(i), live = t >= lines[i].start - 0.3;
+  const next = lines.findIndex((l, k) => k > i && partOf(k) !== who);
+  const soon = next > 0 && lines[next].start - t < 2.5;
+  const show = live ? who : partOf(i);
+  el.hidden = false;
+  el.innerHTML = `<i style="background:${ownerColor(show)}"></i><b>${escapeHtml(ownerName(show))}</b>${live ? '' : '<span>is up</span>'}${soon && live ? `<span class="next">Next: <em style="color:${ownerColor(partOf(next))}">${escapeHtml(ownerName(partOf(next)))}</em></span>` : ''}`;
+}
+/** Results: every singer's grade, plus the chorus sung by everyone. */
+function renderPartyBoard() {
+  const board = $('party-board');
+  if (!PARTY.on || !PARTY.singers.length || !K.lines?.length) { board.hidden = true; return; }
+  const rows = [...PARTY.singers.map(s => s.id), EVERYONE].map(id => {
+    const mine = K.lines.filter(l => l.owner === id && l.score != null);
+    if (!mine.length) return null;
+    const avg = Math.round((100 * mine.reduce((s, l) => s + l.score, 0)) / mine.length);
+    const n = k => mine.filter(l => l.rating === k).length;
+    return { id, avg, grade: GRADES.find(g => avg >= g[1])[0], lines: mine.length, perfect: n('perfect'), great: n('great'), good: n('good') };
+  }).filter(Boolean).sort((a, b) => (a.id === EVERYONE) - (b.id === EVERYONE) || b.avg - a.avg);
+  board.hidden = !rows.length;
+  board.innerHTML = rows.map((r, k) => `<div class="pb-row${r.id === EVERYONE ? ' all' : ''}" style="--owner:${ownerColor(r.id)}">
+      <span class="pb-rank">${r.id === EVERYONE ? '' : k + 1}</span><i></i><strong>${escapeHtml(ownerName(r.id))}</strong>
+      <span class="pb-stats">${r.lines} line${r.lines === 1 ? '' : 's'} · ${r.perfect} Perfect · ${r.great} Great · ${r.good} Good</span>
+      <span class="pb-score">${r.avg}%</span><span class="pb-grade">${r.grade}</span></div>`).join('');
+}
+
+// ── setup: singers, and the parts editor ──
+function partyRender() {
+  $('party-on').checked = PARTY.on;
+  $('party-panel').hidden = !PARTY.on;
+  const list = $('party-singers');
+  list.innerHTML = PARTY.singers.map(s => `<li style="--owner:${s.color}"><i></i><input value="${escapeHtml(s.name)}" maxlength="18" aria-label="Singer name" data-id="${s.id}"><button type="button" class="pb-x" data-x="${s.id}" aria-label="Remove ${escapeHtml(s.name)}">×</button></li>`).join('');
+  list.querySelectorAll('input').forEach(inp => inp.addEventListener('input', () => { const s = singer(inp.dataset.id); if (s) { s.name = inp.value.trim() || 'Singer'; partySave(); partySummary(); } }));
+  list.querySelectorAll('[data-x]').forEach(b => b.addEventListener('click', () => { PARTY.singers = PARTY.singers.filter(s => s.id !== b.dataset.x); PARTY.parts = null; partySave(); partyRender(); renderLyrics(); }));
+  $('party-add').disabled = PARTY.singers.length >= PARTY_COLORS.length;
+  partySummary();
+}
+function partySummary() {
+  const p = $('party-parts');
+  if (!PARTY.singers.length) { p.textContent = 'Add the people singing tonight.'; $('party-edit').hidden = true; return; }
+  if (!LY.data?.lines?.length) { p.textContent = 'Parts are shared out as soon as the lyrics are ready.'; $('party-edit').hidden = true; return; }
+  const parts = partsNow(), count = id => parts.filter(x => x === id).length;
+  p.innerHTML = [...PARTY.singers.map(s => s.id), EVERYONE].filter(id => count(id)).map(id => `<span style="--owner:${ownerColor(id)}"><i></i>${escapeHtml(ownerName(id))} ${count(id)}</span>`).join('');
+  $('party-edit').hidden = false;
+}
+function openPartsEditor() {
+  const parts = partsNow(), list = $('parts-list');
+  const order = [...PARTY.singers.map(s => s.id), EVERYONE];
+  list.innerHTML = LY.data.lines.map((l, i) => `<button type="button" class="pe-line" data-i="${i}" style="--owner:${ownerColor(parts[i])}"><span class="pe-who">${escapeHtml(ownerName(parts[i]))}</span><span class="pe-text">${escapeHtml(l.text)}</span></button>`).join('');
+  list.querySelectorAll('.pe-line').forEach(b => b.addEventListener('click', () => {
+    const i = +b.dataset.i, nextOwner = order[(order.indexOf(PARTY.parts[i]) + 1) % order.length];
+    PARTY.parts[i] = nextOwner;
+    b.style.setProperty('--owner', ownerColor(nextOwner)); b.querySelector('.pe-who').textContent = ownerName(nextOwner);
+  }));
+  $('parts-editor').hidden = false;
+}
+$('party-on').addEventListener('change', e => {
+  PARTY.on = e.target.checked;
+  if (PARTY.on && !PARTY.singers.length) { PARTY.singers = [{ id: 's1', name: 'Singer 1', color: PARTY_COLORS[0] }, { id: 's2', name: 'Singer 2', color: PARTY_COLORS[1] }]; }
+  PARTY.parts = null; partySave(); partyRender(); renderLyrics();
+});
+$('party-add').addEventListener('click', () => {
+  const used = new Set(PARTY.singers.map(s => s.color)), color = PARTY_COLORS.find(c => !used.has(c));
+  if (!color) return;
+  let k = 1; while (PARTY.singers.some(s => s.id === 's' + k)) k++;
+  PARTY.singers.push({ id: 's' + k, name: `Singer ${PARTY.singers.length + 1}`, color });
+  PARTY.parts = null; partySave(); partyRender(); renderLyrics();
+  $('party-singers').querySelector('li:last-child input')?.select();
+});
+$('party-edit').addEventListener('click', openPartsEditor);
+$('parts-auto').addEventListener('click', () => { PARTY.parts = autoParts(); openPartsEditor(); });
+$('parts-done').addEventListener('click', () => { $('parts-editor').hidden = true; partySummary(); renderLyrics(); });
+$('parts-editor').addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); $('parts-done').click(); } });
+partyRender();

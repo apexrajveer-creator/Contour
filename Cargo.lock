@@ -514,7 +514,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "contour"
-version = "1.0.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "contour-engine",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "contour-engine"
-version = "1.0.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "cc",

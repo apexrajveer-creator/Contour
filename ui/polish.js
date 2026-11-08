@@ -123,6 +123,8 @@
     ['Play / pause', 'Space', () => togglePlay?.()],
     ['Import song…', 'Ctrl+I', click('choose')],
     ['Open project…', 'Ctrl+O', () => openProject?.()],
+    ['Close song', 'Ctrl+W', () => closeSong?.()],
+    ['Album colours on or off', '', () => window.ContourAlbum?.set(!window.ContourAlbum.on)],
     ['Save project', 'Ctrl+S', () => (typeof saveProject === 'function' ? saveProject() : $p('save-project')?.click())],
     ['Export stems', '', () => ($p(S.mode === 'studio' ? 'export' : 'simple-save') || $p('export'))?.click()],
     ['Export mix', '', studio(() => $p('bounce')?.click())],
@@ -271,6 +273,10 @@
   document.addEventListener('scroll', hideTip, { passive: true, capture: true });
 
   // ── the wordmark knows when music plays ──
-  setInterval(() => document.documentElement.classList.toggle('playing', typeof S !== 'undefined' && !!S.playing), 200);
+  setInterval(() => {
+    document.documentElement.classList.toggle('playing', typeof S !== 'undefined' && !!S.playing);
+    const c = document.getElementById('close-song'); // only when there is something to close
+    if (c) c.hidden = !(typeof S !== 'undefined' && (S.source || MASH?.a || MASH?.b));
+  }, 200);
   window.ContourPalette = { open, close, commands: C, kind };
 })();

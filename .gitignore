@@ -15,3 +15,9 @@ Thumbs.db
 *.log
 playwright-report/
 test-results/
+
+# downloader tools (private build): fetched by scripts/fetch-tools.ps1, never committed
+src-tauri/binaries/
+
+# DirectML runtime: fetched by scripts/fetch-directml.ps1, bundled with Windows builds, never committed
+src-tauri/dll/

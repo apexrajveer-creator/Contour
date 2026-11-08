@@ -83,7 +83,7 @@
   const controls=document.querySelectorAll('.window-btn');
   if(!api){controls.forEach(b=>{b.disabled=true;b.title='Available in the desktop app';});return;}
   const win=api.getCurrentWindow(),max=document.getElementById('window-maximize');
-  async function updateMax(){try{const maximized=await win.isMaximized();max.setAttribute('aria-label',maximized?'Restore':'Maximize');max.title=maximized?'Restore':'Maximize';max.innerHTML=maximized?'<svg viewBox="0 0 16 16"><path d="M5.5 5.5v-2h7v7h-2"/><rect x="3.5" y="5.5" width="7" height="7" rx=".6"/></svg>':'<svg viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>';}catch(e){console.warn(e);}}
+  async function updateMax(){try{const maximized=await win.isMaximized();max.setAttribute('aria-label',maximized?'Restore':'Maximize');max.title=maximized?'Restore':'Maximize';if(!max.querySelector('svg.ic.max')&&window.ContourIcons)max.innerHTML=window.ContourIcons.svg('maximize');max.classList.toggle('is-max',maximized);}catch(e){console.warn(e);}}
   const run=async fn=>{try{await fn();}catch(e){console.error('Window control failed',e);const toast=document.getElementById('toast');toast.textContent='Window action unavailable. '+String(e);toast.hidden=false;}};
   document.getElementById('window-minimize').onclick=()=>run(()=>win.minimize());
   max.onclick=()=>run(async()=>{await win.toggleMaximize();await updateMax();});

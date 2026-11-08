@@ -3,18 +3,62 @@
 // renderer, so exports sound exactly like the preview.
 'use strict';
 (() => {
-  const NEUTRAL = { warmth: 0, clarity: 0, punch: 0, width: 0.5, space: 0 };
+  const NEUTRAL = { warmth: 0, clarity: 0, punch: 0, width: 0.5, space: 0, gate: -90, lowcut: 0, eq_low: 0, eq_mid: 0, eq_mid_f: 1000, eq_high: 0, deess: 0,
+    comp: 0, comp_ratio: 4, comp_attack: 10, comp_release: 120, comp_makeup: 0, drive: 0, chorus: 0, delay_ms: 0, delay_fb: 0.35, delay_mix: 0.25 };
+  // Presets: each a whole, well-defined sound (everything not listed goes back to neutral).
   const PRESETS = {
-    vocal: { Clean: { warmth: 0.15, clarity: 0.35, punch: 0.3, width: 0.5, space: 0.12 }, Radio: { warmth: 0.1, clarity: 0.6, punch: 0.65, width: 0.4, space: 0.06 },
-      Dreamy: { warmth: 0.25, clarity: 0.3, punch: 0.2, width: 0.7, space: 0.55 }, 'Lo-fi': { warmth: 0.5, clarity: -0.6, punch: 0.5, width: 0.3, space: 0.15 },
-      Stadium: { warmth: 0.2, clarity: 0.45, punch: 0.55, width: 0.6, space: 0.4 } },
-    drums: { Tight: { warmth: 0.1, clarity: 0.3, punch: 0.7, width: 0.5, space: 0.03 }, 'Big room': { warmth: 0.3, clarity: 0.2, punch: 0.5, width: 0.7, space: 0.4 },
-      Vintage: { warmth: 0.45, clarity: -0.4, punch: 0.4, width: 0.4, space: 0.1 } },
-    bass: { Warm: { warmth: 0.5, clarity: -0.2, punch: 0.3, width: 0.35, space: 0 }, Deep: { warmth: 0.8, clarity: -0.3, punch: 0.4, width: 0.3, space: 0 },
-      Gritty: { warmth: 0.3, clarity: 0.5, punch: 0.8, width: 0.4, space: 0 } },
-    music: { Open: { warmth: 0.1, clarity: 0.3, punch: 0.15, width: 0.65, space: 0.1 }, Soft: { warmth: 0.25, clarity: -0.35, punch: 0.1, width: 0.5, space: 0.15 },
-      Wide: { warmth: 0.1, clarity: 0.15, punch: 0.1, width: 0.9, space: 0.12 } },
+    vocal: {
+      Clean: { warmth: 0.15, clarity: 0.35, punch: 0.2, space: 0.12, lowcut: 80, deess: 0.3, comp: -20, comp_ratio: 3, comp_makeup: 3 },
+      Pop: { warmth: 0.1, clarity: 0.5, lowcut: 100, eq_mid: -2, eq_mid_f: 350, eq_high: 3, deess: 0.45, comp: -22, comp_ratio: 4, comp_attack: 8, comp_makeup: 5, drive: 0.08, space: 0.3, delay_ms: 420, delay_fb: 0.3, delay_mix: 0.15 },
+      Bollywood: { warmth: 0.15, clarity: 0.4, lowcut: 100, eq_low: -2, eq_mid: -2.5, eq_mid_f: 350, eq_high: 3, deess: 0.45, comp: -22, comp_ratio: 4, comp_attack: 8, comp_makeup: 5, drive: 0.08, space: 0.4, delay_ms: 500, delay_fb: 0.3, delay_mix: 0.18 },
+      Ballad: { warmth: 0.25, clarity: 0.3, lowcut: 90, eq_mid: -2, eq_mid_f: 350, eq_high: 2, deess: 0.4, comp: -20, comp_ratio: 3, comp_makeup: 4, space: 0.55, delay_ms: 600, delay_fb: 0.35, delay_mix: 0.22 },
+      Radio: { warmth: 0.1, clarity: 0.6, punch: 0.4, width: 0.4, space: 0.06, lowcut: 140, eq_mid: 3, eq_mid_f: 2500, comp: -26, comp_ratio: 6, comp_makeup: 6, drive: 0.15, deess: 0.4 },
+      Rap: { warmth: 0.1, clarity: 0.55, lowcut: 110, eq_mid: 2, eq_mid_f: 3000, deess: 0.5, comp: -26, comp_ratio: 6, comp_attack: 5, comp_release: 90, comp_makeup: 7, drive: 0.12, space: 0.08 },
+      Dreamy: { warmth: 0.25, clarity: 0.3, punch: 0.2, width: 0.7, space: 0.55, lowcut: 90, chorus: 0.45, delay_ms: 360, delay_fb: 0.4, delay_mix: 0.22, deess: 0.3 },
+      Sufi: { warmth: 0.25, clarity: 0.25, lowcut: 80, eq_high: 2, comp: -18, comp_ratio: 2.5, comp_release: 200, comp_makeup: 3, space: 0.5, delay_ms: 520, delay_fb: 0.25, delay_mix: 0.15 },
+      Stadium: { warmth: 0.2, clarity: 0.45, punch: 0.4, width: 0.6, space: 0.4, lowcut: 100, comp: -22, comp_ratio: 4, comp_makeup: 4, delay_ms: 280, delay_fb: 0.35, delay_mix: 0.18, deess: 0.3 },
+      Doubled: { clarity: 0.35, lowcut: 100, comp: -20, comp_ratio: 3, comp_makeup: 3, chorus: 0.4, width: 0.7, space: 0.25 },
+      'Lo-fi': { warmth: 0.5, clarity: -0.6, punch: 0.5, width: 0.3, space: 0.15, lowcut: 200, eq_high: -6, drive: 0.45 },
+      Telephone: { lowcut: 400, eq_mid: 6, eq_mid_f: 1500, eq_high: -12, drive: 0.35, comp: -24, comp_ratio: 6, comp_makeup: 6, width: 0 },
+    },
+    drums: {
+      Tight: { warmth: 0.1, clarity: 0.3, punch: 0.7, space: 0.03 },
+      Punchy: { lowcut: 30, eq_low: 2, eq_mid: -2, eq_mid_f: 400, comp: -22, comp_ratio: 4, comp_attack: 20, comp_release: 120, comp_makeup: 5, clarity: 0.3 },
+      'Big room': { warmth: 0.3, clarity: 0.2, punch: 0.5, width: 0.7, space: 0.4 },
+      Crushed: { comp: -34, comp_ratio: 10, comp_attack: 2, comp_release: 80, comp_makeup: 10, drive: 0.4, clarity: 0.2 },
+      Vintage: { warmth: 0.45, clarity: -0.4, punch: 0.4, width: 0.4, space: 0.1 },
+      'Lo-fi': { warmth: 0.4, clarity: -0.7, eq_high: -8, lowcut: 60, drive: 0.35, width: 0.3 },
+    },
+    bass: {
+      Warm: { warmth: 0.5, clarity: -0.2, punch: 0.3, width: 0.35 },
+      Deep: { warmth: 0.8, clarity: -0.3, punch: 0.4, width: 0.3 },
+      Tight: { lowcut: 35, eq_mid: -2, eq_mid_f: 250, comp: -22, comp_ratio: 5, comp_attack: 10, comp_makeup: 5, width: 0.2 },
+      Gritty: { warmth: 0.3, clarity: 0.5, punch: 0.8, width: 0.4, drive: 0.3 },
+      Sub: { warmth: 0.6, eq_low: 4, eq_high: -6, clarity: -0.4, width: 0 },
+    },
+    music: {
+      Open: { warmth: 0.1, clarity: 0.3, punch: 0.15, width: 0.65, space: 0.1 },
+      Soft: { warmth: 0.25, clarity: -0.35, punch: 0.1, space: 0.15 },
+      Wide: { warmth: 0.1, clarity: 0.15, punch: 0.1, width: 0.9, space: 0.12 },
+      Bright: { clarity: 0.4, eq_high: 3, lowcut: 30 },
+      'Under vocals': { eq_mid: -3, eq_mid_f: 2500, clarity: -0.15, width: 0.65 },
+      'Lo-fi': { warmth: 0.4, clarity: -0.6, eq_high: -6, drive: 0.25, width: 0.4 },
+    },
   };
+  const PRESET_INFO = {
+    Clean: 'Natural and clear: tidied low end, gentle compression, a touch of room', Pop: 'Bright, upfront and polished, with a tempo echo',
+    Bollywood: 'Bright, smooth and upfront, with a lush reverb and echo', Ballad: 'Soft and intimate, in a big gentle space',
+    Radio: 'Forward, punchy and present: cuts through any mix', Rap: 'Tight, dry and upfront, every word clear',
+    Dreamy: 'Wide and shimmering, floating in echo and reverb', Sufi: 'Warm and natural, room for long notes and ornaments',
+    Stadium: 'Big and confident, with a slap echo', Doubled: 'A thicker, wider voice, like a double-tracked take',
+    'Lo-fi': 'Dusty, warm and gritty', Telephone: 'Thin and boxy, like a phone call',
+    Tight: 'Controlled hits, no ring', Punchy: 'Forward kick and snare', 'Big room': 'Drums in a large space',
+    Crushed: 'Squashed, aggressive and loud', Vintage: 'Warm and soft, like an old record',
+    Warm: 'Round and full', Deep: 'Heavy, sub-weighted low end', Gritty: 'Bitey and distorted', Sub: 'Pure low end, mono and dark',
+    Open: 'Airy and spacious', Soft: 'Gentle, darker, laid back', Wide: 'Spread wide around the vocal', Bright: 'More sparkle and detail',
+    'Under vocals': 'Makes room for the singer in the middle',
+  };
+
   const kindOf = t => (isVocal?.(t) || /^take|^rec_/.test(t.id) ? 'vocal' : t.id === 'drums' ? 'drums' : t.id === 'bass' ? 'bass' : 'music');
   const sendOf = space => Math.pow(Math.max(0, Math.min(1, space)), 1.5);
   const dB = v => (v <= 0.0005 ? -Infinity : 20 * Math.log10(v));
@@ -26,9 +70,42 @@
     if (t.send && S.ctx) t.send.gain.setTargetAtTime(sendOf(t.fx.space), S.ctx.currentTime, 0.02);
     if (commit) ContourProduct.changed();
   }
-  const same = (a, b) => ['warmth', 'clarity', 'punch', 'width', 'space'].every(k => Math.abs((a[k] ?? NEUTRAL[k]) - (b[k] ?? NEUTRAL[k])) < 1e-3);
+  const same = (a, b) => Object.keys(NEUTRAL).every(k => Math.abs((a[k] ?? NEUTRAL[k]) - (b[k] ?? NEUTRAL[k])) < 1e-3);
+
+  // Every control: slider range in its own units, how to show the value, and a hint.
+  const pctC = (label, hint) => ({ label, hint, min: 0, max: 100, step: 1, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => `${Math.round(v * 100)}%` });
+  const dbC = (label, hint) => ({ label, hint, min: -12, max: 12, step: 0.5, val: r => r, raw: v => v, fmt: v => (Math.abs(v) < 0.05 ? '0 dB' : `${v > 0 ? '+' : '−'}${Math.abs(v).toFixed(1)} dB`) });
+  const C = {
+    lowcut: { label: 'Low cut', hint: 'Removes rumble and boom below this frequency', min: 0, max: 400, step: 5, val: r => r, raw: v => v, fmt: v => (v < 1 ? 'Off' : `${Math.round(v)} Hz`) },
+    eq_low: dbC('Low', 'Bass shelf at 120 Hz'),
+    eq_mid: dbC('Mid', 'A bell at the Mid frequency: cut to clear mud, boost to bring forward'),
+    eq_mid_f: { label: 'Mid freq', hint: 'Where the Mid band sits', min: 0, max: 100, step: 1, val: r => Math.round(200 * Math.pow(30, r / 100)), raw: v => Math.round((100 * Math.log(v / 200)) / Math.log(30)), fmt: v => (v >= 1000 ? `${(v / 1000).toFixed(1)} kHz` : `${v} Hz`) },
+    eq_high: dbC('High', 'Treble shelf at 6 kHz'),
+    warmth: pctC('Warmth', 'Body in the low end'),
+    clarity: { label: 'Clarity', hint: 'Brighter to the right, softer to the left', min: -100, max: 100, step: 1, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => signed(v) },
+    punch: pctC('Punch', 'Evens out and tightens the hits (a one-knob compressor)'),
+    comp: { label: 'Compressor', hint: 'Threshold: sound above this level is turned down', min: -60, max: 0, step: 1, val: r => r, raw: v => v, fmt: v => (v > -0.01 ? 'Off' : `${v} dB`) },
+    comp_ratio: { label: 'Ratio', hint: 'How firmly the compressor turns loud parts down', min: 1, max: 20, step: 0.5, val: r => r, raw: v => v, fmt: v => `${v}:1` },
+    comp_attack: { label: 'Attack', hint: 'How fast the compressor reacts', min: 0.5, max: 80, step: 0.5, val: r => r, raw: v => v, fmt: v => `${v} ms` },
+    comp_release: { label: 'Release', hint: 'How fast it lets go', min: 20, max: 800, step: 5, val: r => r, raw: v => v, fmt: v => `${v} ms` },
+    comp_makeup: { label: 'Make-up', hint: 'Gain added back after compressing', min: 0, max: 18, step: 0.5, val: r => r, raw: v => v, fmt: v => `+${v.toFixed(1)} dB` },
+    gate: { label: 'Gate', hint: 'Silences everything quieter than this (breaths, hiss, room)', min: -90, max: -20, step: 1, val: r => r, raw: v => v, fmt: v => (v <= -89 ? 'Off' : `${v} dB`) },
+    deess: pctC('De-ess', 'Softens sharp “s” and “t” sounds'),
+    drive: pctC('Drive', 'Warm saturation, from subtle to gritty'),
+    chorus: pctC('Chorus', 'A doubled, shimmering voice'),
+    width: { label: 'Width', hint: '50 = as recorded; left narrows, right widens', min: 0, max: 100, step: 1, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => width(v) },
+    space: pctC('Space', 'Reverb: how much room around the sound'),
+    delay_ms: { label: 'Echo', hint: 'Echo time (Off at zero)', min: 0, max: 800, step: 10, val: r => r, raw: v => v, fmt: v => (v < 1 ? 'Off' : `${v} ms`) },
+    delay_fb: { label: 'Feedback', hint: 'How many times the echo repeats', min: 0, max: 90, step: 1, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => `${Math.round(v * 100)}%` },
+    delay_mix: pctC('Echo mix', 'How loud the echo is'),
+  };
+  const TABS = [['Tone', ['lowcut', 'eq_low', 'eq_mid', 'eq_mid_f', 'eq_high', 'warmth', 'clarity']], ['Dynamics', ['punch', 'comp', 'comp_ratio', 'comp_attack', 'comp_release', 'comp_makeup', 'gate', 'deess']],
+    ['Character', ['drive', 'chorus', 'width']], ['Space', ['space', 'delay_ms', 'delay_fb', 'delay_mix']]];
+  const active = (fx, keys) => keys.some(k => Math.abs((fx[k] ?? NEUTRAL[k]) - NEUTRAL[k]) > 1e-3);
+  let lastTab = 'Tone';
 
   function drawer(t) {
+    t.fx = { ...NEUTRAL, ...t.fx }; // older projects: every new control starts neutral
     const el = document.createElement('div');
     el.className = 'fx-drawer';
     el.id = `fx-${t.id}`;
@@ -39,15 +116,12 @@
     const row = (key, label, min, max, val, fmt, hint) => `<label class="fx-row" title="${hint}"><span>${label}</span><input type="range" data-k="${key}" min="${min}" max="${max}" value="${val}" step="1"><output>${fmt}</output></label>`;
     const lvl = Math.max(-24, Math.min(12, dB(t.vol)));
     el.innerHTML = `
-      <div class="fx-presets">${Object.keys(presets).map(n => `<button type="button" class="chip${same(t.fx, presets[n]) ? ' on' : ''}" data-p="${n}">${n}</button>`).join('')}</div>
+      <div class="fx-presets${t.fxMore ? ' more' : ''}">${Object.keys(presets).map((n, i) => `<button type="button" class="chip${same(t.fx, { ...NEUTRAL, ...presets[n] }) ? ' on' : ''}${i >= 5 ? ' extra' : ''}" data-p="${n}" title="${PRESET_INFO[n] || n}">${n}</button>`).join('')}${Object.keys(presets).length > 5 ? `<button type="button" class="chip fx-more" aria-expanded="${!!t.fxMore}">${t.fxMore ? 'Fewer' : `More (${Object.keys(presets).length - 5})`}</button>` : ''}</div>
       <div class="fx-grid">
         <div class="fx-level">${row('level', 'Level', -24, 12, Math.round(lvl * 2) / 2, fmtDb(lvl), 'Volume of this stem, up to +12 dB')}<div class="fx-meter" aria-hidden="true"><i></i><b></b></div></div>
-        ${row('space', 'Space', 0, 100, Math.round(t.fx.space * 100), pct(t.fx.space), 'Reverb: how much room around the sound')}
-        ${row('warmth', 'Warmth', 0, 100, Math.round(t.fx.warmth * 100), pct(t.fx.warmth), 'Body in the low end')}
-        ${row('clarity', 'Clarity', -100, 100, Math.round(t.fx.clarity * 100), signed(t.fx.clarity), 'Brighter to the right, softer to the left')}
-        ${row('punch', 'Punch', 0, 100, Math.round(t.fx.punch * 100), pct(t.fx.punch), 'Evens out and tightens the hits')}
-        ${row('width', 'Width', 0, 100, Math.round(t.fx.width * 100), width(t.fx.width), '50 = as recorded; left narrows, right widens')}
       </div>
+      <div class="fx-tabs" role="tablist" aria-label="Sound controls">${TABS.map(([name, keys]) => `<button type="button" role="tab" class="fx-tab${name === lastTab ? ' on' : ''}${active(t.fx, keys) ? ' live' : ''}" data-tab="${name}" aria-selected="${name === lastTab}">${name}<i aria-hidden="true"></i></button>`).join('')}</div>
+      ${TABS.map(([name, keys]) => `<div class="fx-grid fx-panel" role="tabpanel" data-panel="${name}"${name === lastTab ? '' : ' hidden'}>${keys.map(k => { const c = C[k]; return `<label class="fx-row" title="${c.hint}"><span>${c.label}</span><input type="range" data-k="${k}" min="${c.min}" max="${c.max}" step="${c.step}" value="${c.raw(t.fx[k])}"><output>${c.fmt(t.fx[k])}</output></label>`; }).join('')}</div>`).join('')}
       <div class="fx-actions">
         <button type="button" class="ghost fx-level-out" title="Even out loud and quiet parts so the whole stem sits at one volume">Level out</button>
         <button type="button" class="ghost fx-sync" ${syncable(t) ? 'title="Pull this lane\'s hits onto the song\'s beat"' : 'disabled title="Separated stems are already in time with the song"'}>Sync to beat</button>
@@ -58,7 +132,7 @@
     sliders.forEach(s => {
       // the double-click reset target; setting it would also move an untouched slider, so restore the value
       const v = s.value;
-      s.defaultValue = s.dataset.k === 'level' ? 0 : s.dataset.k === 'width' ? 50 : 0;
+      s.defaultValue = s.dataset.k === 'level' ? 0 : C[s.dataset.k].raw(NEUTRAL[s.dataset.k]);
       s.value = v;
       s.addEventListener('input', () => {
         const v = +s.value, out = s.nextElementSibling;
@@ -68,27 +142,36 @@
           applyMix?.();
           const lane = t.lane?.querySelector('.vol'); if (lane) lane.value = Math.round(t.vol * 100);
         } else {
-          const val = s.dataset.k === 'clarity' ? v / 100 : v / 100;
+          const c = C[s.dataset.k], val = c.val(v);
           setFx(t, { [s.dataset.k]: val }, false);
-          out.textContent = s.dataset.k === 'clarity' ? signed(val) : s.dataset.k === 'width' ? width(val) : pct(val);
+          out.textContent = c.fmt(val);
+          dots();
         }
         markPresets();
       });
       s.addEventListener('change', () => ContourProduct.changed());
     });
-    const markPresets = () => el.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', same(t.fx, presets[c.dataset.p])));
-    const sync = () => sliders.forEach(s => {
+    const markPresets = () => el.querySelectorAll('.chip[data-p]').forEach(c => c.classList.toggle('on', same(t.fx, { ...NEUTRAL, ...presets[c.dataset.p] })));
+    el.querySelector('.fx-more')?.addEventListener('click', e => { t.fxMore = !t.fxMore; el.querySelector('.fx-presets').classList.toggle('more', t.fxMore); e.currentTarget.textContent = t.fxMore ? 'Fewer' : `More (${Object.keys(presets).length - 5})`; e.currentTarget.setAttribute('aria-expanded', String(t.fxMore)); });
+    const sync = () => { sliders.forEach(s => {
       if (s.dataset.k === 'level') return;
-      const v = t.fx[s.dataset.k];
-      s.value = Math.round(v * 100);
-      s.nextElementSibling.textContent = s.dataset.k === 'clarity' ? signed(v) : s.dataset.k === 'width' ? width(v) : pct(v);
-    });
+      const c = C[s.dataset.k], v = t.fx[s.dataset.k] ?? NEUTRAL[s.dataset.k];
+      s.value = c.raw(v);
+      s.nextElementSibling.textContent = c.fmt(v);
+    }); dots(); };
+    // which tabs have something switched on
+    const dots = () => el.querySelectorAll('.fx-tab').forEach(b => b.classList.toggle('live', active(t.fx, TABS.find(x => x[0] === b.dataset.tab)[1])));
+    el.querySelectorAll('.fx-tab').forEach(b => b.addEventListener('click', () => {
+      lastTab = b.dataset.tab;
+      el.querySelectorAll('.fx-tab').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
+      el.querySelectorAll('.fx-panel').forEach(pn => (pn.hidden = pn.dataset.panel !== lastTab));
+    }));
     // presets: hover to hear, click to keep
     let before = null;
-    el.querySelectorAll('.chip').forEach(c => {
-      c.addEventListener('mouseenter', () => { before = { ...t.fx }; setFx(t, presets[c.dataset.p], false); sync(); });
+    el.querySelectorAll('.chip[data-p]').forEach(c => {
+      c.addEventListener('mouseenter', () => { before = { ...t.fx }; setFx(t, { ...NEUTRAL, ...presets[c.dataset.p] }, false); sync(); });
       c.addEventListener('mouseleave', () => { if (before) { setFx(t, before, false); sync(); before = null; markPresets(); } });
-      c.addEventListener('click', () => { before = null; setFx(t, { ...presets[c.dataset.p] }); sync(); markPresets(); status?.(`${t.label}: ${c.dataset.p}`); });
+      c.addEventListener('click', () => { before = null; setFx(t, { ...NEUTRAL, ...presets[c.dataset.p] }); sync(); markPresets(); status?.(`${t.label}: ${c.dataset.p}`); });
     });
     // a hover preview must never outlive the drawer (closing, or a redraw, restores your real settings)
     el._restore = () => { if (before) { setFx(t, before, false); before = null; } };
@@ -189,7 +272,7 @@
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'fx-btn'; b.setAttribute('aria-expanded', String(!!t.fxOpen));
     b.title = 'Sound: level, space, warmth, clarity, punch, width'; b.setAttribute('aria-label', `${t.label} sound`);
-    b.innerHTML = '<svg viewBox="0 0 12 12" width="10" height="10"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    b.innerHTML = window.ContourIcons?.svg('chevron') || '<svg viewBox="0 0 12 12" width="10" height="10"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     b.setAttribute('aria-controls', `fx-${t.id}`);
     b.addEventListener('pointerdown', e => e.stopPropagation()); // never starts a lane drag
     b.onclick = e => { e.stopPropagation(); toggleDrawer(t, b.closest('.lane, .result'), b); };
@@ -293,5 +376,5 @@
     const d = open.find(x => x.contains(document.activeElement)) || open.find(x => x.matches(':hover'));
     if (d?._toggle) { e.preventDefault(); d._toggle(); }
   });
-  window.ContourSound = { setFx, PRESETS, kindOf, levelOut, audioAction, toggleRecording, REC };
+  window.ContourSound = { setFx, PRESETS, kindOf, levelOut, audioAction, toggleRecording, REC, C, NEUTRAL };
 })();

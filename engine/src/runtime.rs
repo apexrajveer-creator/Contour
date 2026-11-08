@@ -98,6 +98,28 @@ fn short(e: impl std::fmt::Display) -> String {
     if s.chars().count() > 220 { s.chars().take(220).collect::<String>() + "…" } else { s }
 }
 
+/// Load Contour's own DirectML (shipped next to the app) before ONNX Runtime asks for it. Windows'
+/// System32 copy is years older than ONNX Runtime needs: with it, GPU work fails partway through a
+/// job ("DmlFusedNode" errors). Loading ours by full path first means Windows reuses it for every
+/// later request. If it's missing, DirectML is skipped with one clear note.
+#[cfg(target_os = "windows")]
+fn directml_ready() -> std::result::Result<(), String> {
+    static READY: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    READY.get_or_init(|| {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" { fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void; }
+        let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).ok_or_else(|| "Contour couldn't find its own folder.".to_string())?;
+        let dll = dir.join("DirectML.dll");
+        if !dll.exists() {
+            return Err("Contour's DirectML component is missing, so it used the CPU. Reinstalling Contour fixes this.".into());
+        }
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: a valid, NUL-terminated wide path; the module stays loaded for the app's lifetime.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() { Err("Windows couldn't load Contour's DirectML component, so it used the CPU.".into()) } else { Ok(()) }
+    }).clone()
+}
+
 #[allow(unused_variables, unused_mut)]
 fn accelerated(path: &Path, device: Device, optimize: bool, notes: &mut Vec<String>) -> Option<(Session, &'static str)> {
     let mut eps: Vec<(&'static str, ort::ep::ExecutionProviderDispatch)> = Vec::new();
@@ -116,7 +138,11 @@ fn accelerated(path: &Path, device: Device, optimize: bool, notes: &mut Vec<Stri
         ));
     }
     #[cfg(target_os = "windows")]
-    if matches!(device, Device::Auto | Device::DirectMl) {
+    let dml_ok = if matches!(device, Device::Auto | Device::DirectMl) {
+        match directml_ready() { Ok(()) => true, Err(why) => { if !notes.contains(&why) { notes.push(why); } false } }
+    } else { false };
+    #[cfg(target_os = "windows")]
+    if dml_ok {
         // Ask for the high-performance GPU: on laptops the default adapter is often the integrated one.
         eps.push((
             "DirectML",
@@ -149,7 +175,11 @@ fn accelerated(path: &Path, device: Device, optimize: bool, notes: &mut Vec<Stri
         })();
         match attempt {
             Ok(s) => return Some((s, name)),
-            Err(e) => notes.push(format!("{name}: {e}")),
+            Err(e) => {
+                eprintln!("{name} couldn't load {}: {e}", path.display()); // the detail goes to the log
+                let why = format!("{name} couldn't start on this graphics card, so Contour used the CPU.");
+                if !notes.contains(&why) { notes.push(why); }
+            }
         }
     }
     None
@@ -240,7 +270,8 @@ pub fn batch_for(backend: &str) -> usize {
 pub fn max_batch_for(backend: &str) -> usize {
     match backend {
         "CUDA" => 8,
-        "DirectML" | "CoreML" => 4,
+        "DirectML" => 2, // gentler on laptop GPUs and shared video memory
+        "CoreML" => 4,
         _ => 1,
     }
 }

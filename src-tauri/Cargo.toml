@@ -1,6 +1,6 @@
 [package]
 name = "contour"
-version = "1.0.0"
+version = "1.5.0"
 description = "Contour — on-device vocal and instrument stem separation"
 edition = "2021"
 license = "MIT"

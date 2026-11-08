@@ -38,5 +38,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Fetch the DirectML runtime
+        shell: pwsh
+        run: ./scripts/fetch-directml.ps1
+      - name: Fetch yt-dlp and FFmpeg (Search song)
+        shell: pwsh
+        run: ./scripts/fetch-tools.ps1
       - name: Check the desktop app
         run: cargo check -p contour

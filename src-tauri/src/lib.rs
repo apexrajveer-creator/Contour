@@ -1,5 +1,6 @@
 //! Contour desktop app: Tauri commands wrapping the separation engine.
 
+mod downloader; // Search song: YouTube search and download (see downloader.rs)
 use contour_engine::{
     audio::{self, Format},
     models,
@@ -1233,6 +1234,20 @@ async fn sync_stem(state: State<'_, AppState>, id: String) -> CmdResult<SyncResu
     Ok(SyncResult { stem: info, moved })
 }
 
+
+/// The song's embedded cover art as raw image bytes (empty when it has none), for the album colours.
+#[tauri::command]
+async fn cover_art(path: String) -> CmdResult<tauri::ipc::Response> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let p = std::path::Path::new(&path);
+        // embedded cover art first; for a video without one, a frame of the video (private build: ffmpeg)
+        audio::cover_art(p).map(|(_, d)| d).filter(|d| !d.is_empty()).unwrap_or_else(|| downloader::video_frame(p))
+    })
+        .await
+        .map_err(err)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 // ───────────────────────────── first-run setup ─────────────────────────────
 
 /// Models installed during setup so every Simple-mode option and the flagship work offline.
@@ -1422,6 +1437,7 @@ async fn export(
     clips: Option<std::collections::HashMap<String, Vec<Clip>>>,
     labels: Option<std::collections::HashMap<String, String>>,
     fx: Option<std::collections::HashMap<String, contour_engine::fx::FxParams>>,
+    auto: Option<std::collections::HashMap<String, std::collections::HashMap<String, Vec<[f64; 2]>>>>,
 ) -> CmdResult<Vec<String>> {
     let _guard = claim(&state)?;
     let (jobs, source_rate, base) = {
@@ -1432,7 +1448,9 @@ async fn export(
         let clips = clips.unwrap_or_default();
         let labels = labels.unwrap_or_default();
         let fx = fx.unwrap_or_default();
-        let jobs: Vec<(String, Arc<Stereo>, Envelope, contour_engine::fx::FxParams)> = ids
+        let auto = auto.unwrap_or_default();
+        let auto_of = |id: &str| -> contour_engine::fx::FxAuto { auto.get(id).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default() };
+        let jobs: Vec<(String, Arc<Stereo>, Envelope, contour_engine::fx::FxParams, contour_engine::fx::FxAuto)> = ids
             .iter()
             .filter_map(|id| {
                 let env = envelopes.get(id).cloned().unwrap_or_default();
@@ -1441,9 +1459,9 @@ async fn export(
                     _ => a,
                 };
                 if id == "original" {
-                    Some(("Original".to_string(), edited(src.mix.clone()), env, fx.get(id).copied().unwrap_or_default()))
+                    Some(("Original".to_string(), edited(src.mix.clone()), env, fx.get(id).copied().unwrap_or_default(), auto_of(id)))
                 } else {
-                    inner.stems.iter().find(|s| &s.id == id).map(|s| (labels.get(id).cloned().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| s.label.clone()), edited(s.audio.clone()), env, fx.get(id).copied().unwrap_or_default()))
+                    inner.stems.iter().find(|s| &s.id == id).map(|s| (labels.get(id).cloned().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| s.label.clone()), edited(s.audio.clone()), env, fx.get(id).copied().unwrap_or_default(), auto_of(id)))
                 }
             })
             .collect();
@@ -1458,7 +1476,7 @@ async fn export(
         let rate = rate.unwrap_or(source_rate);
         let total = jobs.len();
         let mut written = vec![];
-        for (i, (label, audio, envelope, stem_fx)) in jobs.into_iter().enumerate() {
+        for (i, (label, audio, envelope, stem_fx, stem_auto)) in jobs.into_iter().enumerate() {
             if cancel.load(Ordering::SeqCst) {
                 return Err(contour_engine::Cancelled.into());
             }
@@ -1466,10 +1484,13 @@ async fn export(
             let shaped = {
                 let mut full: Stereo = [audio[0].clone(), audio[1].clone()];
                 if !envelope.is_empty() { apply_envelope(&mut full, &envelope); }
-                let mut full = contour_engine::fx::process_stem(&full, &stem_fx);
-                let send = stem_fx.send();
-                if send > 0.0 {
-                    let wet = contour_engine::fx::reverb(&contour_engine::scale(&full, send));
+                let mut full = contour_engine::fx::process_stem_auto(&full, &stem_fx, &stem_auto);
+                let space_auto = stem_auto.iter().any(|(k, p)| k == "space" && !p.is_empty());
+                if space_auto || stem_fx.send() > 0.0 {
+                    // the reverb send, following its curve when Space is automated
+                    let mut into: Stereo = [full[0].clone(), full[1].clone()];
+                    for i in 0..into[0].len() { let g = contour_engine::fx::send_at(&stem_fx, &stem_auto, i as f64 / SR as f64); into[0][i] *= g; into[1][i] *= g; }
+                    let wet = contour_engine::fx::reverb(&into);
                     for c in 0..2 { for (m, w) in full[c].iter_mut().zip(&wet[c]) { *m += w; } }
                 }
                 slice(&full, start, end)
@@ -1582,9 +1603,12 @@ struct MixPart {
     /// Studio clips for this track (empty: the whole track, unedited).
     #[serde(default)]
     clips: Vec<Clip>,
-    /// The Sound drawer: Warmth, Clarity, Punch, Width and the reverb send.
+    /// The Sound drawer: every control and the reverb send.
     #[serde(default)]
     fx: Option<contour_engine::fx::FxParams>,
+    /// Automation: curves for Pan and any Sound control, (seconds, value in the control's units).
+    #[serde(default)]
+    auto: std::collections::HashMap<String, Vec<[f64; 2]>>,
 }
 
 /// Render the mixer's current balance (levels, pans, mutes) to a single stereo file.
@@ -1600,13 +1624,15 @@ async fn export_mix(
     protect: bool,
     start: Option<f64>,
     end: Option<f64>,
+    master: Option<contour_engine::fx::FxParams>,
+    master_gain_db: Option<f32>,
 ) -> CmdResult<String> {
     let _guard = claim(&state)?;
     let (tracks, source_rate, base) = {
         let inner = state.inner.lock().unwrap();
         let src = inner.source.as_ref().ok_or("Import a song first.")?;
         let base = src.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| src.name.clone());
-        let tracks: Vec<(Arc<Stereo>, f32, f32, Envelope, contour_engine::fx::FxParams)> = parts
+        let tracks: Vec<(Arc<Stereo>, f32, f32, Envelope, contour_engine::fx::FxParams, contour_engine::fx::FxAuto)> = parts
             .iter()
             .filter(|p| p.gain > 0.0)
             .filter_map(|p| {
@@ -1615,7 +1641,8 @@ async fn export_mix(
                 } else {
                     inner.stems.iter().find(|s| s.id == p.id).map(|s| s.audio.clone())
                 };
-                audio.map(|a| (if p.clips.is_empty() { a } else { Arc::new(apply_clips(&a, &p.clips)) }, p.gain, p.pan.clamp(-1.0, 1.0), p.envelope.clone(), p.fx.unwrap_or_default()))
+                let auto: contour_engine::fx::FxAuto = p.auto.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                audio.map(|a| (if p.clips.is_empty() { a } else { Arc::new(apply_clips(&a, &p.clips)) }, p.gain, p.pan.clamp(-1.0, 1.0), p.envelope.clone(), p.fx.unwrap_or_default(), auto))
             })
             .collect();
         (tracks, src.rate, base)
@@ -1630,16 +1657,21 @@ async fn export_mix(
         let mut mix: Stereo = [vec![0.0; n], vec![0.0; n]];
         let mut sends: Stereo = [vec![0.0; n], vec![0.0; n]];
         let mut any_send = false;
-        for (audio, gain, pan, envelope, fx) in &tracks {
-            let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
-            let (gl, gr) = (angle.cos() * std::f32::consts::SQRT_2 * gain, angle.sin() * std::f32::consts::SQRT_2 * gain);
+        for (audio, gain, pan, envelope, fx, auto) in &tracks {
+            let pan_curve = auto.iter().find(|(k, p)| k == "pan" && !p.is_empty()).map(|(_, p)| p.clone());
+            let space_auto = auto.iter().any(|(k, p)| k == "space" && !p.is_empty());
+            let gains = |pan: f32| { let a = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4; (a.cos() * std::f32::consts::SQRT_2 * gain, a.sin() * std::f32::consts::SQRT_2 * gain) };
+            let (gl0, gr0) = gains(*pan);
             let mut src: Stereo = [audio[0].clone(), audio[1].clone()];
             if !envelope.is_empty() { apply_envelope(&mut src, envelope); }
-            // the same order as the live preview: curve → Sound drawer → level/pan → (post-fader) reverb send
-            let src = contour_engine::fx::process_stem(&src, fx);
-            let send = fx.send();
-            any_send |= send > 0.0;
+            // the same order as the live preview: curve → Sound drawer (automated) → level/pan → (post-fader) reverb send
+            let src = contour_engine::fx::process_stem_auto(&src, fx, auto);
+            let send0 = fx.send();
+            any_send |= send0 > 0.0 || space_auto;
             for i in 0..n {
+                let t = i as f64 / SR as f64;
+                let (gl, gr) = match &pan_curve { Some(p) => gains(contour_engine::fx::curve_at(p, t) as f32), None => (gl0, gr0) };
+                let send = if space_auto { contour_engine::fx::send_at(fx, auto, t) } else { send0 };
                 let (l, r) = (src[0][i] * gl, src[1][i] * gr);
                 mix[0][i] += l;
                 mix[1][i] += r;
@@ -1650,7 +1682,9 @@ async fn export_mix(
             let wet = contour_engine::fx::reverb(&sends);
             for c in 0..2 { for (m, w) in mix[c].iter_mut().zip(&wet[c]) { *m += w; } }
         }
-        // the safety limiter, exactly as heard in the preview (look-ahead removed)
+        // mastering on the whole mix (as in the preview), then the safety limiter (look-ahead removed)
+        let mut mix = match &master { Some(m) => contour_engine::fx::process_stem(&mix, m), None => mix };
+        if let Some(db) = master_gain_db { if db.abs() > 0.01 { mix = contour_engine::scale(&mix, 10f32.powf(db / 20.0)); } }
         let mix = contour_engine::fx::limit(&mix, true);
         let rate = rate.unwrap_or(source_rate);
         let mut out = audio::resample(&slice(&mix, start, end), SR, rate)?;
@@ -1835,8 +1869,14 @@ pub fn run() {
             remove_stem,
             transcribe_lyrics,
             cancel_lyrics,
+            downloader::yt_search,
+            downloader::yt_download,
+            downloader::yt_cancel,
+            downloader::yt_available,
+            downloader::yt_update,
             level_stem,
             sync_stem,
+            cover_art,
             restore_stem,
             add_recording,
             sing_transpose
