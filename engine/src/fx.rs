@@ -24,16 +24,48 @@ pub struct FxParams {
     pub punch: f32,
     pub width: f32,
     pub space: f32,
+    /// Noise gate threshold, dBFS (−90 = off).
+    pub gate: f32,
+    /// Low cut (high-pass) frequency, Hz (0 = off).
+    pub lowcut: f32,
+    /// EQ: low shelf at 120 Hz, peaking mid at `eq_mid_f`, high shelf at 6 kHz; dB.
+    pub eq_low: f32,
+    pub eq_mid: f32,
+    pub eq_mid_f: f32,
+    pub eq_high: f32,
+    /// De-esser amount, 0 … 1.
+    pub deess: f32,
+    /// Compressor threshold, dBFS (0 = off), ratio, attack/release ms, make-up dB.
+    pub comp: f32,
+    pub comp_ratio: f32,
+    pub comp_attack: f32,
+    pub comp_release: f32,
+    pub comp_makeup: f32,
+    /// Saturation drive, 0 … 1.
+    pub drive: f32,
+    /// Chorus/doubler amount, 0 … 1.
+    pub chorus: f32,
+    /// Echo: time in ms (0 = off), feedback 0 … 0.9, mix 0 … 1.
+    pub delay_ms: f32,
+    pub delay_fb: f32,
+    pub delay_mix: f32,
 }
 impl Default for FxParams {
     fn default() -> Self {
-        FxParams { warmth: 0.0, clarity: 0.0, punch: 0.0, width: 0.5, space: 0.0 }
+        FxParams {
+            warmth: 0.0, clarity: 0.0, punch: 0.0, width: 0.5, space: 0.0,
+            gate: -90.0, lowcut: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_mid_f: 1000.0, eq_high: 0.0, deess: 0.0,
+            comp: 0.0, comp_ratio: 4.0, comp_attack: 10.0, comp_release: 120.0, comp_makeup: 0.0,
+            drive: 0.0, chorus: 0.0, delay_ms: 0.0, delay_fb: 0.35, delay_mix: 0.25,
+        }
     }
 }
 impl FxParams {
     /// No tonal change at all (the stem passes through untouched).
     pub fn is_neutral(&self) -> bool {
         self.warmth.abs() < 1e-4 && self.clarity.abs() < 1e-4 && self.punch.abs() < 1e-4 && (self.width - 0.5).abs() < 1e-4
+            && self.gate <= -89.0 && self.lowcut < 1.0 && self.eq_low.abs() < 1e-3 && self.eq_mid.abs() < 1e-3 && self.eq_high.abs() < 1e-3
+            && self.deess < 1e-4 && self.comp > -0.01 && self.drive < 1e-4 && self.chorus < 1e-4 && self.delay_ms < 1.0
     }
     /// Send level into the shared reverb.
     pub fn send(&self) -> f32 {
@@ -77,6 +109,11 @@ impl Biquad {
             [(a + 1.0) - (a - 1.0) * c + s, 2.0 * ((a - 1.0) - (a + 1.0) * c), (a + 1.0) - (a - 1.0) * c - s],
         )
     }
+    fn high_pass(f: f64, q: f64) -> Self {
+        let w = 2.0 * std::f64::consts::PI * f / SR as f64;
+        let (c, alpha) = (w.cos(), w.sin() / (2.0 * q));
+        Self::new([(1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
+    }
     fn peaking(f: f64, q: f64, db: f64) -> Self {
         let a = 10f64.powf(db / 40.0);
         let w = 2.0 * std::f64::consts::PI * f / SR as f64;
@@ -92,41 +129,262 @@ impl Biquad {
     }
 }
 
-/// The four knobs applied to one stem.
+/// Attack/release smoothing coefficient for a time constant in seconds.
+fn coef(seconds: f64) -> f64 {
+    1.0 - (-1.0 / (seconds.max(1e-5) * SR as f64)).exp()
+}
+const CHORUS_LEN: usize = 4096; // > 30 ms at 96 kHz
+
+/// Every per-stem effect, in signal order: gate, low cut, tone (Warmth, Clarity, three-band EQ),
+/// de-esser, Punch, compressor, saturation, chorus, echo, width. The shared reverb is a send.
+/// A processor whose settings can change mid-stream (filter states, envelopes and delay lines carry
+/// on), exactly like the live preview, so automation renders the way it plays.
+pub struct StemProc {
+    neutral: bool,
+    w: f64, c: f64, k: f64, wd: f64,
+    warm: Biquad, pres: Biquad, air: Biquad,
+    eql: f64, eqm: f64, eqh: f64,
+    lo_sh: Biquad, mid_pk: Biquad, hi_sh: Biquad,
+    lowcut: f64, hp: Biquad,
+    gate_on: bool, gate_thr: f64, g_env: f64, g_gain: f64,
+    de: f64, ess: Biquad, de_thr: f64, de_env: f64,
+    thr: f64, ratio: f64, makeup: f64, env: f64,
+    comp_on: bool, c_thr: f64, c_ratio: f64, c_att: f64, c_rel: f64, c_makeup: f64, c_env: f64,
+    drive: f64, pre: f64, dmix: f64, norm: f64,
+    ch: f64, cbuf: [Vec<f64>; 2],
+    d_on: bool, d_len: usize, d_n: usize, d_fb: f64, d_mix: f64, dbuf: [Vec<f64>; 2],
+    started: bool,
+}
+fn keep(old: &Biquad, mut new: Biquad) -> Biquad {
+    new.z1 = old.z1;
+    new.z2 = old.z2;
+    new
+}
+impl StemProc {
+    pub fn new(p: &FxParams) -> Self {
+        let sr = SR as f64;
+        let d_len = (sr as usize) + 2;
+        let z = Biquad::default();
+        let mut s = StemProc {
+            neutral: true, w: 0.0, c: 0.0, k: 0.0, wd: 0.5,
+            warm: z, pres: z, air: z, eql: 0.0, eqm: 0.0, eqh: 0.0, lo_sh: z, mid_pk: z, hi_sh: z, lowcut: 0.0, hp: z,
+            gate_on: false, gate_thr: -90.0, g_env: 0.0, g_gain: 1.0,
+            de: 0.0, ess: z, de_thr: 0.0, de_env: 0.0,
+            thr: 0.0, ratio: 1.0, makeup: 1.0, env: 0.0,
+            comp_on: false, c_thr: 0.0, c_ratio: 1.0, c_att: 0.0, c_rel: 0.0, c_makeup: 1.0, c_env: 0.0,
+            drive: 0.0, pre: 1.0, dmix: 0.0, norm: 1.0,
+            ch: 0.0, cbuf: [vec![0.0; CHORUS_LEN], vec![0.0; CHORUS_LEN]],
+            d_on: false, d_len, d_n: 1, d_fb: 0.0, d_mix: 0.0, dbuf: [vec![0.0; d_len], vec![0.0; d_len]],
+            started: false,
+        };
+        s.set(p);
+        s
+    }
+    /// New settings: coefficients change, every state carries on (no clicks).
+    pub fn set(&mut self, p: &FxParams) {
+        let sr = SR as f64;
+        self.neutral = p.is_neutral();
+        let (w, c, k, wd) = (p.warmth.clamp(0.0, 1.0) as f64, p.clarity.clamp(-1.0, 1.0) as f64, p.punch.clamp(0.0, 1.0) as f64, p.width.clamp(0.0, 1.0) as f64);
+        self.w = w; self.c = c; self.k = k; self.wd = wd;
+        self.warm = keep(&self.warm, Biquad::low_shelf(220.0, 6.0 * w));
+        self.pres = keep(&self.pres, Biquad::peaking(3200.0, 0.9, if c > 0.0 { 4.0 * c } else { 1.5 * c }));
+        self.air = keep(&self.air, Biquad::high_shelf(8000.0, if c > 0.0 { 4.0 * c } else { 9.0 * c }));
+        self.eql = p.eq_low.clamp(-15.0, 15.0) as f64;
+        self.eqm = p.eq_mid.clamp(-15.0, 15.0) as f64;
+        self.eqh = p.eq_high.clamp(-15.0, 15.0) as f64;
+        self.lo_sh = keep(&self.lo_sh, Biquad::low_shelf(120.0, self.eql));
+        self.mid_pk = keep(&self.mid_pk, Biquad::peaking((p.eq_mid_f as f64).clamp(150.0, 8000.0), 1.0, self.eqm));
+        self.hi_sh = keep(&self.hi_sh, Biquad::high_shelf(6000.0, self.eqh));
+        self.lowcut = (p.lowcut as f64).clamp(0.0, 600.0);
+        self.hp = keep(&self.hp, Biquad::high_pass(self.lowcut.max(10.0), std::f64::consts::FRAC_1_SQRT_2));
+        let gate_on = p.gate > -89.0;
+        // a fresh stream starts with the gate closed; switching it on later keeps it open (no cut-out)
+        if !gate_on { self.g_gain = 1.0; } else if !self.started { self.g_gain = 0.0; }
+        self.gate_on = gate_on;
+        self.gate_thr = p.gate.clamp(-90.0, 0.0) as f64;
+        self.de = p.deess.clamp(0.0, 1.0) as f64;
+        self.ess = keep(&self.ess, Biquad::high_pass(5500.0, std::f64::consts::FRAC_1_SQRT_2));
+        self.de_thr = -20.0 - 25.0 * self.de;
+        self.thr = -8.0 - 22.0 * k;
+        self.ratio = 1.0 + 3.0 * k;
+        self.makeup = 10f64.powf(if k > 0.0 { (-self.thr * (1.0 - 1.0 / self.ratio) * 0.5).min(9.0) } else { 0.0 } / 20.0);
+        self.comp_on = p.comp < -0.01;
+        self.c_thr = (p.comp as f64).clamp(-60.0, 0.0);
+        self.c_ratio = (p.comp_ratio as f64).clamp(1.0, 20.0);
+        self.c_att = coef(p.comp_attack as f64 / 1000.0);
+        self.c_rel = coef(p.comp_release as f64 / 1000.0);
+        self.c_makeup = 10f64.powf((p.comp_makeup as f64).clamp(0.0, 24.0) / 20.0);
+        self.drive = p.drive.clamp(0.0, 1.0) as f64;
+        self.pre = 1.0 + 9.0 * self.drive;
+        self.dmix = (self.drive * 1.5).min(1.0);
+        self.norm = self.pre.tanh();
+        self.ch = p.chorus.clamp(0.0, 1.0) as f64;
+        let dms = (p.delay_ms as f64).clamp(0.0, 1000.0);
+        self.d_on = dms >= 1.0;
+        self.d_n = ((dms * sr / 1000.0).round() as usize).clamp(1, self.d_len - 1);
+        self.d_fb = (p.delay_fb as f64).clamp(0.0, 0.9);
+        self.d_mix = (p.delay_mix as f64).clamp(0.0, 1.0);
+    }
+    /// One stereo sample; `i` is the sample's index from the start of the stream.
+    #[inline]
+    pub fn tick(&mut self, mut x: [f64; 2], i: usize) -> [f64; 2] {
+        self.started = true;
+        if self.neutral { return x; }
+        let sr = SR as f64;
+        if self.gate_on {
+            let lvl = x[0].abs().max(x[1].abs());
+            self.g_env += (if lvl > self.g_env { coef(0.001) } else { coef(0.08) }) * (lvl - self.g_env);
+            let target = if 20.0 * self.g_env.max(1e-9).log10() > self.gate_thr { 1.0 } else { 0.0 };
+            self.g_gain += (if target > self.g_gain { coef(0.002) } else { coef(0.06) }) * (target - self.g_gain);
+            x[0] *= self.g_gain;
+            x[1] *= self.g_gain;
+        }
+        for c2 in 0..2 {
+            let mut v = x[c2];
+            if self.lowcut >= 1.0 { v = self.hp.run(c2, v); }
+            v = self.air.run(c2, self.pres.run(c2, self.warm.run(c2, v)));
+            if self.eql != 0.0 { v = self.lo_sh.run(c2, v); }
+            if self.eqm != 0.0 { v = self.mid_pk.run(c2, v); }
+            if self.eqh != 0.0 { v = self.hi_sh.run(c2, v); }
+            x[c2] = v;
+        }
+        if self.de > 0.0 {
+            let h = [self.ess.run(0, x[0]), self.ess.run(1, x[1])];
+            let lvl = h[0].abs().max(h[1].abs());
+            self.de_env += (if lvl > self.de_env { coef(0.001) } else { coef(0.06) }) * (lvl - self.de_env);
+            let db = 20.0 * self.de_env.max(1e-9).log10();
+            let g = 10f64.powf((if db > self.de_thr { (self.de_thr - db) * 0.75 } else { 0.0 }) / 20.0);
+            x[0] = x[0] - h[0] + h[0] * g;
+            x[1] = x[1] - h[1] + h[1] * g;
+        }
+        if self.k > 0.0 {
+            let lvl = x[0].abs().max(x[1].abs());
+            self.env += (if lvl > self.env { coef(0.008) } else { coef(0.120) }) * (lvl - self.env);
+            let db = 20.0 * self.env.max(1e-9).log10();
+            let gr = if db > self.thr { (self.thr - db) * (1.0 - 1.0 / self.ratio) } else { 0.0 };
+            let g = 10f64.powf(gr / 20.0) * self.makeup;
+            x[0] *= g;
+            x[1] *= g;
+        }
+        if self.comp_on {
+            let lvl = x[0].abs().max(x[1].abs());
+            self.c_env += (if lvl > self.c_env { self.c_att } else { self.c_rel }) * (lvl - self.c_env);
+            let db = 20.0 * self.c_env.max(1e-9).log10();
+            let gr = if db > self.c_thr { (self.c_thr - db) * (1.0 - 1.0 / self.c_ratio) } else { 0.0 };
+            let g = 10f64.powf(gr / 20.0) * self.c_makeup;
+            x[0] *= g;
+            x[1] *= g;
+        }
+        if self.drive > 0.0 {
+            for c2 in 0..2 { x[c2] = x[c2] * (1.0 - self.dmix) + ((self.pre * x[c2]).tanh() / self.norm) * self.dmix; }
+        }
+        if self.ch > 0.0 {
+            let (c_base, c_depth, c_rate) = (0.015 * sr, 0.004 * sr, 0.9);
+            let ph = 2.0 * std::f64::consts::PI * c_rate * i as f64 / sr;
+            for c2 in 0..2 {
+                let wpos = i % CHORUS_LEN;
+                self.cbuf[c2][wpos] = x[c2];
+                let d = c_base + c_depth * (ph + c2 as f64 * std::f64::consts::FRAC_PI_2).sin();
+                let rp = i as f64 - d;
+                if rp >= 0.0 {
+                    let i0 = rp.floor();
+                    let fr = rp - i0;
+                    let a = self.cbuf[c2][(i0 as usize) % CHORUS_LEN];
+                    let b = self.cbuf[c2][(i0 as usize + 1) % CHORUS_LEN];
+                    let y = a + (b - a) * fr;
+                    x[c2] = (x[c2] + self.ch * 0.7 * y) / (1.0 + 0.35 * self.ch);
+                }
+            }
+        }
+        if self.d_on {
+            let wpos = i % self.d_len;
+            for c2 in 0..2 {
+                let y = self.dbuf[c2][(wpos + self.d_len - self.d_n) % self.d_len];
+                self.dbuf[c2][wpos] = x[c2] + y * self.d_fb;
+                x[c2] += self.d_mix * y;
+            }
+        }
+        let (m, s) = ((x[0] + x[1]) * 0.5, (x[0] - x[1]) * 0.5 * 2.0 * self.wd);
+        [m + s, m - s]
+    }
+}
+
 pub fn process_stem(audio: &Stereo, p: &FxParams) -> Stereo {
     if p.is_neutral() {
         return audio.clone();
     }
-    let (w, c, k, wd) = (p.warmth.clamp(0.0, 1.0) as f64, p.clarity.clamp(-1.0, 1.0) as f64, p.punch.clamp(0.0, 1.0) as f64, p.width.clamp(0.0, 1.0) as f64);
-    let mut warm = Biquad::low_shelf(220.0, 6.0 * w);
-    let mut pres = Biquad::peaking(3200.0, 0.9, if c > 0.0 { 4.0 * c } else { 1.5 * c });
-    let mut air = Biquad::high_shelf(8000.0, if c > 0.0 { 4.0 * c } else { 9.0 * c });
-    let thr = -8.0 - 22.0 * k;
-    let ratio = 1.0 + 3.0 * k;
-    let makeup = 10f64.powf(if k > 0.0 { (-thr * (1.0 - 1.0 / ratio) * 0.5).min(9.0) } else { 0.0 } / 20.0);
-    let (att, rel) = (1.0 - (-1.0 / (0.008 * SR as f64)).exp(), 1.0 - (-1.0 / (0.120 * SR as f64)).exp());
-    let mut env = 0.0f64;
+    let mut proc = StemProc::new(p);
     let n = audio[0].len();
     let mut out: Stereo = [vec![0.0; n], vec![0.0; n]];
     for i in 0..n {
-        let mut l = audio[0][i] as f64;
-        let mut r = audio[1][i] as f64;
-        l = air.run(0, pres.run(0, warm.run(0, l)));
-        r = air.run(1, pres.run(1, warm.run(1, r)));
-        if k > 0.0 {
-            let lvl = l.abs().max(r.abs());
-            env += (if lvl > env { att } else { rel }) * (lvl - env);
-            let db = 20.0 * env.max(1e-9).log10();
-            let gr = if db > thr { (thr - db) * (1.0 - 1.0 / ratio) } else { 0.0 };
-            let g = 10f64.powf(gr / 20.0) * makeup;
-            l *= g;
-            r *= g;
-        }
-        let (m, s) = ((l + r) * 0.5, (l - r) * 0.5 * 2.0 * wd);
-        out[0][i] = (m + s) as f32;
-        out[1][i] = (m - s) as f32;
+        let y = proc.tick([audio[0][i] as f64, audio[1][i] as f64], i);
+        out[0][i] = y[0] as f32;
+        out[1][i] = y[1] as f32;
     }
     out
+}
+
+/// Automation: for each control, a curve of (seconds, value in the control's own units).
+pub type FxAuto = Vec<(String, Vec<[f64; 2]>)>;
+
+/// A curve's value at `t` (straight lines between points, flat beyond the ends).
+pub fn curve_at(pts: &[[f64; 2]], t: f64) -> f64 {
+    match pts.len() {
+        0 => 0.0,
+        _ if t <= pts[0][0] => pts[0][1],
+        _ => {
+            for w in pts.windows(2) {
+                if t <= w[1][0] { return w[0][1] + (w[1][1] - w[0][1]) * ((t - w[0][0]) / (w[1][0] - w[0][0]).max(1e-9)); }
+            }
+            pts[pts.len() - 1][1]
+        }
+    }
+}
+/// Set one control by name (the names used in projects and the interface).
+pub fn set_control(p: &mut FxParams, key: &str, v: f64) {
+    let v = v as f32;
+    match key {
+        "warmth" => p.warmth = v, "clarity" => p.clarity = v, "punch" => p.punch = v, "width" => p.width = v, "space" => p.space = v,
+        "gate" => p.gate = v, "lowcut" => p.lowcut = v, "eq_low" => p.eq_low = v, "eq_mid" => p.eq_mid = v, "eq_mid_f" => p.eq_mid_f = v,
+        "eq_high" => p.eq_high = v, "deess" => p.deess = v, "comp" => p.comp = v, "comp_ratio" => p.comp_ratio = v,
+        "comp_attack" => p.comp_attack = v, "comp_release" => p.comp_release = v, "comp_makeup" => p.comp_makeup = v,
+        "drive" => p.drive = v, "chorus" => p.chorus = v, "delay_ms" => p.delay_ms = v, "delay_fb" => p.delay_fb = v, "delay_mix" => p.delay_mix = v,
+        _ => {} // volume and pan are applied by the mixer, not here
+    }
+}
+/// The settings at time `t`: the base settings with every automated control at its curve's value.
+pub fn params_at(base: &FxParams, auto: &FxAuto, t: f64) -> FxParams {
+    let mut p = *base;
+    for (k, pts) in auto { if !pts.is_empty() { set_control(&mut p, k, curve_at(pts, t)); } }
+    p
+}
+/// The effects with automation: settings follow their curves, updated every 256 samples (~6 ms).
+pub fn process_stem_auto(audio: &Stereo, base: &FxParams, auto: &FxAuto) -> Stereo {
+    let auto: FxAuto = auto.iter().filter(|(k, pts)| !pts.is_empty() && !matches!(k.as_str(), "volume" | "pan" | "space")).cloned().collect();
+    if auto.is_empty() {
+        return process_stem(audio, base);
+    }
+    let n = audio[0].len();
+    let mut proc = StemProc::new(&params_at(base, &auto, 0.0));
+    let mut out: Stereo = [vec![0.0; n], vec![0.0; n]];
+    let mut i = 0;
+    while i < n {
+        proc.set(&params_at(base, &auto, i as f64 / SR as f64));
+        for j in i..(i + 256).min(n) {
+            let y = proc.tick([audio[0][j] as f64, audio[1][j] as f64], j);
+            out[0][j] = y[0] as f32;
+            out[1][j] = y[1] as f32;
+        }
+        i += 256;
+    }
+    out
+}
+/// The reverb send level at time `t` (Space can be automated).
+pub fn send_at(base: &FxParams, auto: &FxAuto, t: f64) -> f32 {
+    match auto.iter().find(|(k, pts)| k == "space" && !pts.is_empty()) {
+        Some((_, pts)) => (curve_at(pts, t) as f32).clamp(0.0, 1.0).powf(1.5),
+        None => base.send(),
+    }
 }
 
 // ───────────────────────── reverb (Freeverb) ─────────────────────────
@@ -333,5 +591,42 @@ mod tests {
         let gap_after = db(l, q);
         assert!(gap_after.abs() < gap_before.abs() - 8.0, "phrase gap {gap_before:.1} dB → {gap_after:.1} dB");
         assert!(y[0][2 * n + n / 4].abs() < 1e-6, "silence stays silent");
+    }
+}
+
+#[cfg(test)]
+mod automation_tests {
+    use super::*;
+    fn tone(n: usize) -> Stereo {
+        let x: Vec<f32> = (0..n).map(|i| 0.3 * (i as f32 * 0.05).sin() + 0.2 * (i as f32 * 0.31).sin()).collect();
+        [x.clone(), x]
+    }
+    #[test]
+    fn a_flat_curve_is_the_same_as_the_setting() {
+        let a = tone(20000);
+        let base = FxParams { warmth: 0.2, ..Default::default() };
+        let direct = process_stem(&a, &FxParams { drive: 0.5, eq_high: 4.0, ..base });
+        let auto: FxAuto = vec![("drive".into(), vec![[0.0, 0.5], [1.0, 0.5]]), ("eq_high".into(), vec![[0.0, 4.0]])];
+        let curved = process_stem_auto(&a, &base, &auto);
+        let max = (0..2).flat_map(|c| direct[c].iter().zip(&curved[c]).map(|(x, y)| (x - y).abs())).fold(0f32, f32::max);
+        assert!(max < 1e-6, "a flat curve differs from the setting by {max}");
+    }
+    #[test]
+    fn a_curve_changes_the_sound_over_time() {
+        let n = SR as usize * 2;
+        let a = tone(n);
+        // drive ramps from nothing to full over two seconds
+        let auto: FxAuto = vec![("drive".into(), vec![[0.0, 0.0], [2.0, 1.0]])];
+        let out = process_stem_auto(&a, &FxParams::default(), &auto);
+        let diff = |from: usize| (from..from + 2000).map(|i| (out[0][i] - a[0][i]).abs()).sum::<f32>();
+        assert!(diff(1000) < diff(n - 3000) * 0.1, "the end should be far more driven than the start");
+    }
+    #[test]
+    fn the_reverb_send_follows_its_curve() {
+        let base = FxParams { space: 0.2, ..Default::default() };
+        let auto: FxAuto = vec![("space".into(), vec![[0.0, 0.0], [10.0, 1.0]])];
+        assert!(send_at(&base, &auto, 0.0) < 1e-6);
+        assert!((send_at(&base, &auto, 10.0) - 1.0).abs() < 1e-6);
+        assert!((send_at(&base, &vec![], 3.0) - base.send()).abs() < 1e-6, "no curve: the drawer's setting");
     }
 }

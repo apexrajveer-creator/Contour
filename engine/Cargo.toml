@@ -1,6 +1,6 @@
 [package]
 name = "contour-engine"
-version = "1.0.0"
+version = "1.5.0"
 edition = "2024"
 description = "On-device music source separation engine (MDX-Net + HT-Demucs on ONNX Runtime)"
 license = "MIT"

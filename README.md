@@ -4,7 +4,7 @@
 
 # Contour
 
-**Split any song into stems. Sing it. Play it. Mix it.**<br>
+**Split any song into stems. Sing it. Remix it. Mix it beautifully.**<br>
 All on your own computer. Nothing is ever uploaded.
 
 <sub>An Echelon product. Created by Rajveer Raj.</sub>
@@ -14,7 +14,7 @@ All on your own computer. Nothing is ever uploaded.
 [![License](https://img.shields.io/github/license/apexrajveer-creator/contour?color=9aa6b8)](LICENSE)
 [![CI](https://github.com/apexrajveer-creator/contour/actions/workflows/ci.yml/badge.svg)](https://github.com/apexrajveer-creator/contour/actions/workflows/ci.yml)
 
-<img src="docs/screenshots/studio.jpg" alt="Contour Studio: stems on a timeline, with a vocal's Sound drawer open" width="100%">
+<img src="docs/screenshots/studio.jpg" alt="Contour Studio: stems on a timeline, with a vocal's Sound drawer open on the Dynamics tab" width="100%">
 
 </div>
 
@@ -25,7 +25,22 @@ All on your own computer. Nothing is ever uploaded.
 - **Beautiful without training.** Hover a preset and hear it. Press *Level out* and a vocal sits at one volume. A safety limiter means nothing ever distorts.
 - **Real tools when you want them.** Clips, crossfades, lanes, curves, precision drags, a command palette.
 
+## New in 1.5
+
+- **A mixer and one-click mastering:** channel strips for every stem, and a master strip with Balanced, Bright, Warm, Punchy, Loud and Streaming.
+- **Automation for every control:** draw curves for volume, pan, reverb, EQ, compression, drive, chorus, width and echo.
+- **A full channel per stem:** low cut, three-band EQ, compressor, gate, de-esser, drive, chorus and echo, with 29 described presets.
+- **Party mode in Sing,** fairer grading, and melodies that no longer mistake instruments for singing.
+- **Album colours:** Contour can take on each song's colours, from its cover art or its sound.
+- **Search song:** find a song on YouTube from inside Contour and open it in one click.
+- **Smooth zoom and scroll,** a custom icon set, fluid motion, and Recent songs and projects.
+
+See the [changelog](CHANGELOG.md) for everything.
+
 ## Four ways to use it
+
+### Search song
+Search YouTube from any mode, pick a result and Contour downloads the best audio and opens it, ready to separate, sing or remix. The first time, you accept short terms: download only music you have the right to use, for your own personal use, and follow the law and YouTube's terms where you live. Powered by the open-source yt-dlp and FFmpeg.
 
 ### Simple: drop a song, get stems
 Choose *Remove vocals*, *Isolate vocals*, *Split into 4* or *Split into 6*. Watch the stems appear, switch them on and off, and export.
@@ -33,11 +48,15 @@ Choose *Remove vocals*, *Isolate vocals*, *Split into 4* or *Split into 6*. Watc
 <img src="docs/screenshots/simple.jpg" alt="Simple mode: a song split into vocals, drums, bass and other" width="100%">
 
 ### Studio: edit and mix
-- Every stem is a lane with mute, solo, level, pan and volume curves.
+- Every stem is a lane with mute, solo, level and pan; scroll over the waveforms to zoom smoothly around the mouse, Shift+scroll to move along.
 - Split, move, trim, fade and duplicate clips; **automatic crossfades** wherever clips meet; **box select** (Ctrl + drag); hold **Alt** for 10× precision.
-- Open any stem's **▾ Sound drawer**: presets per stem type (Vocals: Clean, Radio, Dreamy, Lo-fi, Stadium · Drums · Bass · Instrumental), Level up to +12 dB, Space (reverb), Warmth, Clarity, Punch and Width, all heard live while you drag, and rendered identically on export.
+- Each stem's **▾ Sound drawer** is a full channel in four tabs: **Tone** (low cut, low, mid and high EQ, warmth, clarity), **Dynamics** (compressor, gate, de-esser, punch), **Character** (drive, chorus, width) and **Space** (reverb and echo). 29 presets with plain descriptions, from *Clean* and *Pop* to *Bollywood*, *Ballad* and *Telephone*. Everything is heard live and rendered identically on export.
+- **Automation for every control:** in Curves mode, choose what a lane's curve drives (volume, pan or any Sound control) and draw it.
+- **The Mixer:** channel strips with faders, meters, pan, mute and solo, plus a master strip with **one-click mastering**.
 - **Level out** evens a stem's loud and quiet passages. **Record** (R) straight onto a new lane.
-- Drag lanes to reorder, double-click to rename, add any audio file as a lane.
+- Drag lanes to reorder, double-click to rename, add any audio file as a lane. **Recent** songs and projects reopen in one click.
+
+<img src="docs/screenshots/mixer.jpg" alt="The Mixer: channel strips for every stem and a master strip with one-click mastering" width="100%">
 
 ### Mashup: one singer, another band
 Pick a song for the vocals and one for the music. Contour separates both, locks the vocal to the music's beat grid, matches the key, and gives you four lanes (Vocals A, Music A, Vocals B, Music B) to blend however you like. Changes re-render in seconds.
@@ -50,6 +69,8 @@ Pick a song for the vocals and one for the music. Contour separates both, locks 
 - **Gentle scoring:** a quiet *Perfect · Great · Good* as each line ends, a grade, a timeline of every line, and personal bests.
 - **Tune it:** pitch-correct your take to the melody or the key, from natural to robotic, keeping your vibrato.
 - **Import a take** recorded elsewhere, and it lines up automatically.
+- **Party mode:** add singers, each with a colour. Parts are shared out automatically, the chorus is everyone, and every singer is graded on their own lines.
+- **Fair grading:** close is rewarded (full credit within 80 cents, a little timing slack), and only the actual singing is scored, never the instruments.
 
 <table><tr>
 <td><img src="docs/screenshots/sing.jpg" alt="Sing mode: lyrics with a word-by-word sweep"></td>
@@ -60,7 +81,7 @@ Pick a song for the vocals and one for the music. Contour separates both, locks 
 
 ## Download
 
-1. Grab **`Contour_1.0.0_x64-setup.exe`** from the [latest release](https://github.com/apexrajveer-creator/contour/releases/latest).
+1. Grab **`Contour_1.5.0_x64-setup.exe`** from the [latest release](https://github.com/apexrajveer-creator/contour/releases/latest).
 2. Run it. The installer downloads the core models (~890 MB, once, verified by SHA-256) so Contour works offline afterwards.
 3. Open a song and go.
 
@@ -117,6 +138,8 @@ Every mixing effect is implemented twice, in the Rust engine for exports and on 
 | **Alt + drag** | Precision: a tenth of the speed, no snapping |
 | **R** | Record in Studio |
 | **Ctrl + Z** / **Ctrl + Shift + Z** | Undo / redo |
+| **Scroll** over waveforms | Zoom around the mouse · **Shift + scroll** moves along |
+| **Ctrl + W** | Close the song |
 | **?** | All shortcuts |
 
 ## Privacy
@@ -131,6 +154,10 @@ Contour has no accounts, no analytics and no telemetry. Audio is processed local
 git clone https://github.com/apexrajveer-creator/contour.git
 cd contour
 npm ci
+# Windows: fetch the DirectML runtime that the installer bundles (once per machine)
+powershell -ExecutionPolicy Bypass -File scripts/fetch-directml.ps1
+# Windows: fetch yt-dlp and FFmpeg for Search song (once per machine)
+powershell -ExecutionPolicy Bypass -File scripts/fetch-tools.ps1
 npm run dev            # run the app
 npm run build          # build the installer (src-tauri/target/release/bundle)
 npm run build:cuda     # optional: NVIDIA CUDA build (needs CUDA 13 + cuDNN 9)
@@ -162,10 +189,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how everything fits togethe
 
 ## Roadmap
 
-- One-click mastering and *Balance for me*
-- Share a performance as a video with lyrics
-- Word-level lyric alignment and romanised lyrics (Hindi, Tamil, …)
-- Lyrics on the GPU · song key and tempo controls · video import and MP3 export
+- A song library that reopens any song instantly, with its stems, lyrics and settings
+- Song key and tempo controls, section markers and arranging by section
+- *Balance for me* and *Make room for the vocal*
+- Share a performance as a video with lyrics; video import and MP3 export
+- Romanised lyrics (Hindi, Tamil and more) and music cancellation on the microphone
 - Code-signed builds, auto-updates, macOS
 
 ## Credits

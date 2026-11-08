@@ -19,6 +19,15 @@ third-party components, which remain under their own licenses.
 | Signalsmith Stretch, Signalsmith Linear | `engine/vendor/signalsmith/` | MIT (see the license files in that folder) |
 | Bricolage Grotesque | `ui/fonts/` | SIL Open Font License 1.1 |
 
+## Bundled tools (Search song)
+
+| Tool | Source | License |
+|---|---|---|
+| yt-dlp | https://github.com/yt-dlp/yt-dlp | The Unlicense (public domain) |
+| FFmpeg (release essentials build) | https://www.gyan.dev/ffmpeg/builds/ · source: https://ffmpeg.org/download.html | GNU GPL v3; the license and source location are installed with Contour in `licenses/` |
+
+Both are downloaded at build time by `scripts/fetch-tools.ps1` and installed next to the app. Contour runs them as separate programs.
+
 ## Libraries (via Cargo and npm)
 
 Notable dependencies include ONNX Runtime (MIT, via the `ort` crate), Tauri (MIT / Apache-2.0),

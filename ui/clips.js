@@ -253,9 +253,9 @@ function drawClipOverlay(t, cv, start, span) {
     const sel = S.clipSel.has(c.id), hov = S.clipHover?.id === c.id, w = Math.max(1, x1 - x0);
     g.globalAlpha = 1;
     roundRectPath(g, x0 + 0.5, 1.5, w - 1, H - 3, 5);
-    if (sel) { g.fillStyle = 'rgba(141,184,240,.09)'; g.fill(); }
+    if (sel) { g.fillStyle = accA(.09); g.fill(); }
     g.lineWidth = sel ? 1.5 : 1;
-    g.strokeStyle = sel ? 'rgba(141,184,240,.95)' : hexA(t.color, hov ? 0.6 : 0.3);
+    g.strokeStyle = sel ? accA(.95) : hexA(t.color, hov ? 0.6 : 0.3);
     g.stroke();
     const fade = (xa, xb, rising) => {
       g.fillStyle = 'rgba(3,8,18,.42)';

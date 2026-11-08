@@ -301,8 +301,15 @@ fn fxcheck(dir: &str) -> Result<()> {
         Ok(())
     };
     write("signal.f32", &sig)?;
-    write("stem.f32", &fx::process_stem(&sig, &fx::FxParams { warmth: 0.6, clarity: 0.5, punch: 0.7, width: 0.8, space: 0.0 }))?;
-    write("dark.f32", &fx::process_stem(&sig, &fx::FxParams { warmth: 0.2, clarity: -0.7, punch: 0.0, width: 0.3, space: 0.0 }))?;
+    write("stem.f32", &fx::process_stem(&sig, &fx::FxParams { warmth: 0.6, clarity: 0.5, punch: 0.7, width: 0.8, space: 0.0, ..Default::default() }))?;
+    write("dark.f32", &fx::process_stem(&sig, &fx::FxParams { warmth: 0.2, clarity: -0.7, punch: 0.0, width: 0.3, space: 0.0, ..Default::default() }))?;
+    // the full chain: every new effect at once (gate, low cut, EQ, de-esser, compressor, drive, chorus, echo)
+    write("chain.f32", &fx::process_stem(&sig, &fx::FxParams {
+        warmth: 0.3, clarity: 0.4, punch: 0.3, width: 0.7, space: 0.0,
+        gate: -40.0, lowcut: 90.0, eq_low: -3.0, eq_mid: 4.0, eq_mid_f: 2500.0, eq_high: 3.0, deess: 0.6,
+        comp: -24.0, comp_ratio: 5.0, comp_attack: 5.0, comp_release: 90.0, comp_makeup: 6.0,
+        drive: 0.4, chorus: 0.5, delay_ms: 180.0, delay_fb: 0.45, delay_mix: 0.3,
+    }))?;
     write("reverb.f32", &fx::reverb(&sig))?;
     write("limit.f32", &fx::limit(&sig, false))?;
     eprintln!("wrote fxcheck files to {dir}");

@@ -290,6 +290,9 @@ try {
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE) throw new Error('PatternWaves framebuffer unavailable');
     draw();
   }
+  // the halftone's current colours: Contour's blue, or the song's when album colours are on
+  const BASE_INK=[.065,.21,.43], BASE_ACCENT=[.16,.36,.6];
+  let ink=BASE_INK.slice(), accent=BASE_ACCENT.slice(), inkTo=ink.slice(), accentTo=accent.slice();
   function draw() {
     const pitch=9, ox=Math.floor((canvas.width-cols*pitch)/2), oy=Math.floor((canvas.height-rows*pitch)/2);
     use(field); gl.bindFramebuffer(gl.FRAMEBUFFER,fb); gl.viewport(0,0,cols,rows);
@@ -305,11 +308,27 @@ try {
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D,blank); uniform(marks,'tAtlas','uniform1i',1); gl.activeTexture(gl.TEXTURE0);
     uniform(marks,'uOrigin','uniform2f',ox,oy); uniform(marks,'uPitch','uniform2f',pitch,pitch); uniform(marks,'uGrid','uniform2f',cols,rows);
     uniform(marks,'uPattern','uniform1i',0); uniform(marks,'uMarkSize','uniform1f',.95); uniform(marks,'uStroke','uniform1f',1.1);
-    uniform(marks,'uColor','uniform3f',.065,.21,.43); uniform(marks,'uAccent','uniform3f',.16,.36,.6);
+    uniform(marks,'uColor','uniform3f',...ink); uniform(marks,'uAccent','uniform3f',...accent); // never reset to blue
     uniform(marks,'uBackground','uniform4f',0,0,0,0); uniform(marks,'uAtlas','uniform3f',1,1,0);
     gl.drawArrays(gl.TRIANGLES,0,3);
   }
   let interval=100, paused=false, timer=0;
+  // the halftone's two colours glide toward their targets (album colours, or Contour's own blue)
+  function tint(k){for(let i=0;i<3;i++){ink[i]+=(inkTo[i]-ink[i])*k;accent[i]+=(accentTo[i]-accent[i])*k;}use(marks);uniform(marks,'uColor','uniform3f',...ink);uniform(marks,'uAccent','uniform3f',...accent);}
+  // A colour change runs its own short transition and redraws on every step, whatever the halftone's
+  // own loop is doing (it runs at a low frame rate in Studio and pauses during separation).
+  let tween=0;
+  function recolour(){
+    cancelAnimationFrame(tween);
+    const from=[ink.slice(),accent.slice()], t0=performance.now(), ms=reduced.matches||document.hidden?0:1200;
+    const step=now=>{
+      const k=ms?Math.min(1,(now-t0)/ms):1, e=1-Math.pow(1-k,3);
+      for(let i=0;i<3;i++){ink[i]=from[0][i]+(inkTo[i]-from[0][i])*e;accent[i]=from[1][i]+(accentTo[i]-from[1][i])*e;}
+      tint(0); draw();
+      tween=k<1?requestAnimationFrame(step):0;
+    };
+    if(ms)tween=requestAnimationFrame(step);else step(performance.now());
+  }
   function frame(now) {
     raf=0; if(document.hidden || reduced.matches || paused) return;
     if(now-last>=interval) { time+=Math.min((now-last)/1000,.1)*.18; last=now; draw(); }
@@ -317,7 +336,7 @@ try {
   }
   // Contour drives this: still while a separation runs (the GPU belongs to the models),
   // and a lower frame rate in Studio, where large glass panels re-blur on every frame.
-  window.ContourBackground={set(o){if(o.interval)interval=o.interval;if('paused' in o){paused=o.paused;if(paused){cancelAnimationFrame(raf);clearTimeout(timer);raf=timer=0;}else start();}}};
+  window.ContourBackground={set(o){if('colors' in o){const c=o.colors;inkTo=(c?.color||BASE_INK).slice();accentTo=(c?.accent||BASE_ACCENT).slice();recolour();}if(o.interval)interval=o.interval;if('paused' in o){paused=o.paused;if(paused){cancelAnimationFrame(raf);clearTimeout(timer);raf=timer=0;}else start();}}};
   function start() { if(!raf && !timer && !paused && !document.hidden && !reduced.matches) {last=performance.now(); raf=requestAnimationFrame(frame);} }
   document.addEventListener('visibilitychange',()=>{if(document.hidden){cancelAnimationFrame(raf);clearTimeout(timer);raf=timer=0;}else start();});
   reduced.addEventListener('change',()=>{cancelAnimationFrame(raf);clearTimeout(timer);raf=timer=0;draw();start();});

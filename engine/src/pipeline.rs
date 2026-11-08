@@ -226,6 +226,9 @@ impl Tracker<'_> {
     }
 }
 
+/// Set once the graphics card has failed twice: later jobs this session go straight to the CPU.
+static GPU_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn first_line(e: &anyhow::Error) -> String {
     let s = format!("{e:#}");
     let s = s.lines().next().unwrap_or("").to_string();
@@ -275,6 +278,11 @@ impl Engine {
             } else if is_demucs {
                 // CPU: keep the vocal models warm; hold at most one Demucs model (each needs ~1.3 GB).
                 self.cache.retain(|_, v| matches!(v, Loaded::Mdx(_)));
+            }
+            if self.device != Device::Cpu && GPU_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+                // the graphics card already failed this session: don't make every job fail on it again
+                self.device = Device::Cpu;
+                self.note("The graphics card couldn't run Contour's models earlier, so it's using the CPU until you restart Contour.".into());
             }
             let (session, backend) = if is_demucs { runtime::load_heavy(&path, self.device)? } else { runtime::load_session(&path, self.device, true)? };
             for n in runtime::accelerator_notes() {
@@ -385,18 +393,23 @@ impl Engine {
         attempt < 2 && self.device != Device::Cpu && !self.backend.starts_with("CPU") && !crate::is_cancelled(e) && runtime::is_device_lost(e)
     }
 
+    /// A note for the person: once each, short and plain (the technical detail goes to the log).
+    fn note(&mut self, text: String) {
+        if !self.notes.contains(&text) { self.notes.push(text); }
+    }
+
     /// First failure: drop every GPU session, give the driver a moment to recover, retry on the GPU
-    /// with the smallest batch. Second failure: finish this job on the CPU from this step on.
+    /// with the smallest batch. Second failure: finish on the CPU, and remember it for the rest of the
+    /// session so later jobs (and the other stems of this one) don't fail on the GPU all over again.
     fn recover_gpu(&mut self, attempt: u32, e: &anyhow::Error) {
-        let gpu = self.backend.clone();
-        let detail = format!("{e:#}").lines().next().unwrap_or("").chars().take(140).collect::<String>();
+        eprintln!("GPU error on {} (attempt {attempt}): {e:#}", self.backend);
         self.cache.clear();
         self.gpu_batch.clear();
         if attempt == 1 {
-            self.notes.push(format!("{gpu} reset during separation; Contour recovered and continued on the GPU. ({detail})"));
             std::thread::sleep(std::time::Duration::from_millis(1500));
         } else {
-            self.notes.push(format!("{gpu} failed twice, so Contour finished this job on the CPU. ({detail})"));
+            GPU_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.note("The graphics card couldn't run this model, so Contour used the CPU.".into());
             self.device = Device::Cpu;
         }
     }
@@ -532,7 +545,9 @@ impl Engine {
         match self.separate_on_device(mix, req, report, cancel) {
             Err(e) if self.device != Device::Cpu && !crate::is_cancelled(&e) && !self.backend.starts_with("CPU") && runtime::is_device_lost(&e) => {
                 let gpu = self.backend.clone();
-                self.notes.push(format!("{gpu} stopped responding during separation, so Contour finished on the CPU. ({})", first_line(&e)));
+                eprintln!("{gpu} stopped responding: {}", first_line(&e));
+                GPU_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.note("The graphics card stopped responding, so Contour finished on the CPU.".into());
                 report(Progress { fraction: 0.0, stage: format!("{gpu} stopped responding — continuing on CPU"), detail: String::new() });
                 self.cache.clear();
                 self.device = Device::Cpu;

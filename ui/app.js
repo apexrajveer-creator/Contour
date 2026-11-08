@@ -37,7 +37,17 @@ const ICON = {
   play: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.4v9.2a.6.6 0 0 0 .9.5l7.4-4.6a.6.6 0 0 0 0-1L5.9 2.9a.6.6 0 0 0-.9.5Z"/></svg>',
   pause: '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="3" width="2.6" height="10" rx=".8"/><rect x="9.4" y="3" width="2.6" height="10" rx=".8"/></svg>',
 };
-const ACCENT = '#8db8f0';
+/** The play buttons keep one icon that morphs between play and pause (icons.js draws it). */
+function setPlayIcon(el, playing) {
+  if (!el) return;
+  if (!el.querySelector('svg.ic.pp')) el.innerHTML = window.ContourIcons?.svg('play') || (playing ? ICON.pause : ICON.play);
+  el.classList.toggle('is-playing', !!playing);
+}
+// Contour's interface colours, as the canvas drawings use them. Album colours replace them (album.js).
+let ACCENT = '#8db8f0';
+const UI_RGB = { accent: [141, 184, 240], line: [173, 205, 250] };
+const accA = a => `rgba(${UI_RGB.accent.join(',')},${a})`;
+const lineA = a => `rgba(${UI_RGB.line.join(',')},${a})`;
 window.ContourPerf={wavePaints:0,strataPaints:0,pcmRequests:0,analysisSlices:0,frames:0};
 const dbOf = g => (g <= 0.0001 ? '−∞ dB' : `${(20 * Math.log10(g)).toFixed(1).replace('-', '−')} dB`);
 const panOf = p => (Math.abs(p) < 0.01 ? 'Centre' : `${p < 0 ? 'L' : 'R'} ${Math.round(Math.abs(p) * 100)}`);
@@ -733,7 +743,7 @@ function paintIdle(g, W, H) {
       const w = 1 + 0.09 * Math.sin(3 * a + k * 0.6) + 0.05 * Math.sin(5 * a - k);
       g.lineTo(cx + rx * w * Math.cos(a), cy + ry * w * Math.sin(a));
     }
-    g.strokeStyle = k === 0 ? 'rgba(238,242,248,.7)' : k < 4 ? `rgba(79,209,197,${0.5 - k * 0.07})` : `rgba(141,184,240,${0.34 - (k - 4) * 0.05})`;
+    g.strokeStyle = k === 0 ? 'rgba(238,242,248,.7)' : k < 4 ? `rgba(79,209,197,${0.5 - k * 0.07})` : `${accA(0.34 - (k - 4) * 0.05)}`;
     g.stroke();
   }
 }
@@ -745,7 +755,9 @@ $('strata').addEventListener('click', async e => {
 });
 
 // ───────────────────────── studio mode ─────────────────────────
-const viewSpan = () => duration() / ZOOMS[S.zoom];
+// zoom is continuous: level 0 = the whole song, each +1 doubles the magnification (up to 64×)
+const zoomFactor = () => Math.pow(2, clamp(S.zoom || 0, 0, ZOOMS.length - 1));
+const viewSpan = () => duration() / zoomFactor();
 const viewStart = () => clamp(S.viewStart, 0, Math.max(0, duration() - viewSpan()));
 // ── lane management: drag a lane's name to reorder, double-click to rename, drag its bottom edge to resize ──
 const parentOf = t => (PARENT[t.id] && S.tracks.some(x => x.id === PARENT[t.id]) ? PARENT[t.id] : null);
@@ -856,7 +868,7 @@ function renderStudio() {
     lane.className = 'lane' + (PARENT[t.id] ? ' child' : '') + (isGroup ? ' group' : '');
     lane.style.setProperty('--c', t.color);
     lane.innerHTML = `<div class="lane-head">
-        <div class="lane-name">${isGroup ? '<button class="fold" aria-label="Collapse"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg></button>' : ''}<span class="lane-label">${escapeHtml(t.label)}</span><small>${i < 9 ? i + 1 : ''}</small><i class="has-curve" title="Has a volume curve" hidden></i></div>
+        <div class="lane-name">${isGroup ? `<button class="fold" aria-label="Collapse">${window.ContourIcons?.svg('chevron') || '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg>'}</button>` : ''}<span class="lane-label">${escapeHtml(t.label)}</span><small>${i < 9 ? i + 1 : ''}</small><i class="has-curve" title="Has a volume curve" hidden></i></div>
         <div class="lane-btns"><button class="m" aria-pressed="false" title="Mute">M</button><button class="s" aria-pressed="false" title="Solo (Shift adds)">S</button></div>
         <div class="lane-mix"><input type="range" class="vol" min="0" max="400" value="${Math.round(t.vol * 100)}" aria-label="${escapeHtml(t.label)} level" title="Level"><input type="range" class="pan" min="-100" max="100" value="${Math.round(t.pan * 100)}" aria-label="${escapeHtml(t.label)} pan" title="Pan (double-click to centre)"><div class="lane-meter"><i></i></div></div>
       </div><canvas></canvas>`;
@@ -985,7 +997,7 @@ function drawStudio() {
     drawLane(t, start, span);
   }
   drawRuler(start, span);
-  $('zoom-label').textContent = S.zoom ? `${ZOOMS[S.zoom]}×` : 'Fit';
+  { const f = zoomFactor(); $('zoom-label').textContent = S.zoom < 0.02 ? 'Fit' : `${f < 10 ? f.toFixed(1) : Math.round(f)}×`; }
   placePlayhead();
 }
 function niceStep(span, px) { const want = (span / px) * 90; for (const s of [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300]) if (s >= want) return s; return 600; }
@@ -998,7 +1010,7 @@ function drawRuler(start, span) {
   const W = r.width, H = r.height;
   if (S.region) {
     const x0 = ((S.region[0] - start) / span) * W, x1 = ((S.region[1] - start) / span) * W;
-    g.fillStyle = S.loop ? 'rgba(141,184,240,.38)' : 'rgba(141,184,240,.16)';
+    g.fillStyle = S.loop ? accA(.38) : accA(.16);
     g.fillRect(x0, 5, x1 - x0, H - 10);
   }
   if (!duration()) return;
@@ -1053,29 +1065,75 @@ function placePlayhead(){
   });
   c.addEventListener('dblclick', () => { S.region = null; if (S.playing && S.loop) restart(); drawStudio(); ContourProduct.changed(); });
 })();
+// Smooth zoom and scroll: targets that the view glides toward, anchored where you point.
+const VIEW = { zoom: null, start: null, anchor: 0, frac: 0, raf: 0 };
+const calmView = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+function viewLoop() {
+  VIEW.raf = 0;
+  if (!duration()) return;
+  let moving = false;
+  if (VIEW.zoom !== null) {
+    const d = VIEW.zoom - S.zoom;
+    if (Math.abs(d) < 0.004 || calmView()) { S.zoom = VIEW.zoom; VIEW.zoom = null; } else { S.zoom += d * 0.28; moving = true; }
+    S.viewStart = VIEW.anchor - VIEW.frac * viewSpan(); // the point under the mouse stays put
+    if (VIEW.start !== null) VIEW.start = S.viewStart;
+  } else if (VIEW.start !== null) {
+    const d = VIEW.start - S.viewStart;
+    if (Math.abs(d) < viewSpan() * 0.0005 || calmView()) { S.viewStart = VIEW.start; VIEW.start = null; } else { S.viewStart += d * 0.3; moving = true; }
+  }
+  S.viewStart = viewStart();
+  drawStudio();
+  if (moving) VIEW.raf = requestAnimationFrame(viewLoop);
+}
+// ── one-click mastering: a finishing chain on the whole mix ──
+const MASTERING = {
+  off: null,
+  balanced: { label: 'Balanced', hint: 'Gentle glue and a touch of polish', fx: { lowcut: 25, eq_low: 1, eq_high: 1.5, comp: -16, comp_ratio: 2, comp_attack: 30, comp_release: 220, comp_makeup: 2 }, gain: 0 },
+  bright: { label: 'Bright', hint: 'More air and sparkle on top', fx: { lowcut: 30, eq_high: 3, clarity: 0.2, comp: -16, comp_ratio: 2, comp_attack: 30, comp_release: 200, comp_makeup: 2 }, gain: 0 },
+  warm: { label: 'Warm', hint: 'Fuller lows, softer highs, a little tape', fx: { warmth: 0.3, eq_high: -1, drive: 0.06, comp: -16, comp_ratio: 2.5, comp_attack: 30, comp_release: 250, comp_makeup: 2 }, gain: 0 },
+  punchy: { label: 'Punchy', hint: 'Tighter, more forward drums and bass', fx: { lowcut: 30, eq_low: 1.5, eq_mid: -1.5, eq_mid_f: 400, comp: -20, comp_ratio: 3, comp_attack: 12, comp_release: 140, comp_makeup: 4 }, gain: 0 },
+  loud: { label: 'Loud', hint: 'As loud as it gets without distorting', fx: { lowcut: 30, eq_low: 1, eq_high: 1.5, comp: -22, comp_ratio: 4, comp_attack: 15, comp_release: 150, comp_makeup: 6, drive: 0.08 }, gain: 2 },
+  streaming: { label: 'Streaming', hint: 'Balanced loudness for Spotify, YouTube and Apple Music', fx: { lowcut: 25, eq_high: 1, comp: -18, comp_ratio: 2, comp_attack: 30, comp_release: 200, comp_makeup: 3 }, gain: 0 },
+};
+S.mastering ??= 'off';
+function masterFxOf(key) { const m = MASTERING[key]; return m ? { ...(window.ContourSound?.NEUTRAL || {}), ...m.fx } : null; }
+function applyMastering() {
+  const fx = masterFxOf(S.mastering);
+  S.masterFx?.port.postMessage(fx || {});
+  if (S.masterTrim && S.ctx) S.masterTrim.gain.setTargetAtTime(Math.pow(10, (MASTERING[S.mastering]?.gain || 0) / 20), S.ctx.currentTime, 0.02);
+  const sum = document.querySelector('.export-summary');
+  if (sum) sum.dataset.mastered = MASTERING[S.mastering] ? `Mastered: ${MASTERING[S.mastering].label}` : '';
+}
+function setMastering(key) { S.mastering = MASTERING[key] !== undefined ? key : 'off'; applyMastering(); ContourProduct.changed(); }
+function masterPayload() { const fx = masterFxOf(S.mastering); return fx ? { master: fx, master_gain_db: MASTERING[S.mastering].gain || 0 } : {}; }
 function setZoom(z, anchorTime) {
   if (!duration()) return;
-  const old = viewSpan(), oldStart = viewStart();
-  S.zoom = clamp(z, 0, ZOOMS.length - 1);
+  const target = clamp(z, 0, ZOOMS.length - 1);
   const t = anchorTime ?? currentPos();
-  S.viewStart = t - ((t - oldStart) / old) * viewSpan();
-  drawStudio();
+  VIEW.anchor = t; VIEW.frac = (t - viewStart()) / viewSpan();
+  VIEW.zoom = target; VIEW.start = null;
+  if (!VIEW.raf) VIEW.raf = requestAnimationFrame(viewLoop);
 }
-$('zoom-in').onclick = () => setZoom(S.zoom + 1);
-$('zoom-out').onclick = () => setZoom(S.zoom - 1);
+function panBy(seconds) {
+  if (!duration() || S.zoom < 0.01) return;
+  VIEW.start = clamp((VIEW.start ?? S.viewStart) + seconds, 0, Math.max(0, duration() - viewSpan()));
+  if (!VIEW.raf) VIEW.raf = requestAnimationFrame(viewLoop);
+}
+$('zoom-in').onclick = () => setZoom((VIEW.zoom ?? S.zoom) + 1);
+$('zoom-out').onclick = () => setZoom((VIEW.zoom ?? S.zoom) - 1);
+// The wheel over the waveforms zooms (around the mouse); Shift+wheel or a sideways swipe moves along
+// the timeline. Over the lane names the wheel scrolls the lanes as usual.
 $('lanes').addEventListener('wheel', e => {
   if (!duration()) return;
   const c = e.target.closest('.lane canvas');
-  if (e.ctrlKey || e.metaKey) {
-    e.preventDefault();
-    let t;
-    if (c) { const r = c.getBoundingClientRect(); t = viewStart() + ((e.clientX - r.left) / r.width) * viewSpan(); }
-    setZoom(S.zoom + (e.deltaY < 0 ? 1 : -1), t);
-  } else if (S.zoom && (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY))) {
-    e.preventDefault();
-    S.viewStart = viewStart() + ((e.deltaX || e.deltaY) / 600) * viewSpan();
-    drawStudio();
-  }
+  if (!c && !(e.ctrlKey || e.metaKey)) return;
+  const sideways = e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
+  e.preventDefault();
+  const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1; // lines or pages → pixels
+  if (sideways) { panBy((((e.deltaX || e.deltaY) * unit) / 900) * viewSpan()); return; }
+  let t;
+  if (c) { const r = c.getBoundingClientRect(); t = viewStart() + ((e.clientX - r.left) / r.width) * viewSpan(); }
+  setZoom((VIEW.zoom ?? S.zoom) - clamp(e.deltaY * unit, -240, 240) / 300, t);
 }, { passive: false });
 new ResizeObserver(requestVisuals).observe(document.body);
 $('lanes').addEventListener('scroll',requestVisuals,{passive:true});
@@ -1092,6 +1150,56 @@ const yToGain = (y, H) => {
   return Math.pow(10, Math.min(DB_MAX, db) / 20);
 };
 const dbText = g => (g <= 0 ? '−∞ dB' : `${(20 * Math.log10(g)).toFixed(1).replace('-', '−')} dB`);
+// ── automation: a lane's curve can control Volume (as before), Pan, or any Sound control ──
+// Non-volume curves store 0…1 along the control's own slider range (so a curve feels like the slider).
+const AUTO_KEYS = ['volume', 'pan', 'space', 'warmth', 'clarity', 'eq_low', 'eq_mid', 'eq_high', 'lowcut', 'comp', 'deess', 'drive', 'chorus', 'width', 'delay_mix'];
+const PAN_SPEC = { label: 'Pan', min: -100, max: 100, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => (Math.abs(v) < 0.005 ? 'Centre' : `${Math.round(Math.abs(v) * 100)}% ${v < 0 ? 'left' : 'right'}`) };
+function autoSpec(k) {
+  if (k === 'volume') return null;
+  if (k === 'pan') return PAN_SPEC;
+  return window.ContourSound?.C?.[k] || null;
+}
+const autoLabel = k => (k === 'volume' ? 'Volume' : autoSpec(k)?.label || k);
+const autoKeyOf = t => (AUTO_KEYS.includes(t.autoKey) ? t.autoKey : 'volume');
+function curveOf(t) { const k = autoKeyOf(t); if (k === 'volume') return t.env; t.auto ??= {}; return (t.auto[k] ??= []); }
+function setCurve(t, pts) { const k = autoKeyOf(t); if (k === 'volume') t.env = pts; else { t.auto ??= {}; t.auto[k] = pts; } }
+const normOf = (sp, v) => clamp((sp.raw(v) - sp.min) / (sp.max - sp.min), 0, 1);
+const valOf = (sp, g) => sp.val(sp.min + clamp(g, 0, 1) * (sp.max - sp.min));
+function yOf(t, g, H) { return autoSpec(autoKeyOf(t)) ? clamp(PAD + (1 - g) * (H - 2 * PAD), PAD, H - PAD) : gainToY(g, H); }
+function gOf(t, y, H) { return autoSpec(autoKeyOf(t)) ? clamp(1 - (y - PAD) / (H - 2 * PAD), 0, 1) : yToGain(y, H); }
+function textOf(t, g) { const sp = autoSpec(autoKeyOf(t)); return sp ? sp.fmt(valOf(sp, g)) : dbText(g); }
+/** Where a curve rests before you shape it: the control's current setting. */
+function restOf(t) {
+  const k = autoKeyOf(t), sp = autoSpec(k);
+  if (!sp) return 1;
+  const base = k === 'pan' ? t.pan : (t.fxBase?.[k] ?? t.fx?.[k] ?? window.ContourSound?.NEUTRAL?.[k] ?? 0);
+  return normOf(sp, base);
+}
+const hasAnyCurve = t => t.env.length > 0 || Object.values(t.auto || {}).some(a => a.length);
+/** Natural-unit curves for export: { key: [[seconds, value], …] }. */
+function autoPayload(t) {
+  const out = {};
+  for (const [k, pts] of Object.entries(t.auto || {})) { const sp = autoSpec(k); if (sp && pts.length) out[k] = pts.map(p => [p.t, valOf(sp, p.g)]); }
+  return out;
+}
+/** While playing (or when the playhead moves), automated controls follow their curves. */
+let autoLast = -1;
+function applyAutomation(force) {
+  const pos = currentPos();
+  if (!force && Math.abs(pos - autoLast) < 0.015) return;
+  autoLast = pos;
+  for (const t of S.tracks) {
+    for (const [k, pts] of Object.entries(t.auto || {})) {
+      if (!pts.length) continue;
+      const sp = autoSpec(k); if (!sp) continue;
+      const v = valOf(sp, envAt(pts, pos));
+      if (k === 'pan') { if (Math.abs((t.pan ?? 0) - v) > 1e-3) { t.pan = v; if (t.panner && S.ctx) t.panner.pan.setTargetAtTime(v, S.ctx.currentTime, 0.015); } continue; }
+      t.fxBase ??= {}; if (!(k in t.fxBase)) t.fxBase[k] = t.fx[k];
+      if (Math.abs((t.fx[k] ?? 0) - v) > 1e-4) window.ContourSound?.setFx(t, { [k]: v }, false);
+    }
+  }
+}
+(function automationTicker() { if (S.mode === 'studio' && (S.playing || S.curves)) applyAutomation(false); requestAnimationFrame(automationTicker); })();
 function envAt(env, t) {
   if (!env.length) return 1;
   if (t <= env[0].t) return env[0].g;
@@ -1107,32 +1215,33 @@ function drawLane(t, start = viewStart(), span = viewSpan() || 1) {
   drawWave(c, t, start, span, t.leaf || t.id === 'original' ? 0.85 : 0.6);
   drawClipOverlay(t, c, start, span);
   const editable = !(!t.leaf && t.id !== 'original');
-  if (!editable || (!t.env.length && !S.curves)) return;
+  ensureAutoPill(t, c, editable);
+  if (!editable || (!curveOf(t).length && !S.curves)) return;
   const g = c.getContext('2d'), dpr = Math.min(2, devicePixelRatio || 1);
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.globalAlpha = 1;
   const W = c.width / dpr, H = c.height / dpr, X = s => ((s - start) / span) * W;
   if (S.curves) { // unity reference
     g.strokeStyle = 'rgba(255,255,255,.08)'; g.setLineDash([3, 4]); g.beginPath();
-    g.moveTo(0, gainToY(1, H) + 0.5); g.lineTo(W, gainToY(1, H) + 0.5); g.stroke(); g.setLineDash([]);
+    g.moveTo(0, yOf(t, restOf(t), H) + 0.5); g.lineTo(W, yOf(t, restOf(t), H) + 0.5); g.stroke(); g.setLineDash([]);
   }
-  const env = t.env;
+  const env = curveOf(t);
   g.strokeStyle = S.curves ? '#e6eaee' : 'rgba(230,234,238,.5)';
   g.lineWidth = 1.25;
   g.beginPath();
-  if (!env.length) { g.moveTo(0, gainToY(1, H)); g.lineTo(W, gainToY(1, H)); }
+  if (!env.length) { g.moveTo(0, yOf(t, restOf(t), H)); g.lineTo(W, yOf(t, restOf(t), H)); }
   else {
-    g.moveTo(0, gainToY(envAt(env, start), H));
-    for (const p of env) if (p.t > start && p.t < start + span) g.lineTo(X(p.t), gainToY(p.g, H));
-    g.lineTo(W, gainToY(envAt(env, start + span), H));
+    g.moveTo(0, yOf(t, envAt(env, start), H));
+    for (const p of env) if (p.t > start && p.t < start + span) g.lineTo(X(p.t), yOf(t, p.g, H));
+    g.lineTo(W, yOf(t, envAt(env, start + span), H));
   }
   g.stroke();
   if (!S.curves) return;
   env.forEach((p, i) => {
-    const x = X(p.t), y = gainToY(p.g, H);
+    const x = X(p.t), y = yOf(t, p.g, H);
     if (x < -4 || x > W + 4) return;
     const on = (S.sel?.t === t && S.sel.idx === i) || (S.hover?.t === t && S.hover.idx === i);
-    g.fillStyle = on ? '#8db8f0' : '#06122a';
+    g.fillStyle = on ? ACCENT : '#06122a';
     g.strokeStyle = on ? '#d6e7ff' : '#e9eef6';
     g.lineWidth = 1;
     g.fillRect(Math.round(x) - 3, Math.round(y) - 3, 6, 6);
@@ -1142,21 +1251,24 @@ function drawLane(t, start = viewStart(), span = viewSpan() || 1) {
 function hitPoint(t, x, y, W, H) {
   const start = viewStart(), span = viewSpan() || 1;
   let best = -1, bd = 49;
-  t.env.forEach((p, i) => {
-    const dx = ((p.t - start) / span) * W - x, dy = gainToY(p.g, H) - y, d = dx * dx + dy * dy;
+  curveOf(t).forEach((p, i) => {
+    const dx = ((p.t - start) / span) * W - x, dy = yOf(t, p.g, H) - y, d = dx * dx + dy * dy;
     if (d < bd) { bd = d; best = i; }
   });
   return best;
 }
 function insertPoint(t, time, gain) {
-  if (!t.env.length) t.env.push({ t: 0, g: 1 }, { t: duration(), g: 1 });
+  const env = curveOf(t);
+  if (!env.length) { const r0 = restOf(t); env.push({ t: 0, g: r0 }, { t: duration(), g: r0 }); }
   const p = { t: clamp(time, 0, duration()), g: gain };
-  let i = t.env.findIndex(q => q.t > p.t);
-  if (i < 0) i = t.env.length;
-  t.env.splice(i, 0, p);
+  const same = env.findIndex(q => Math.abs(q.t - p.t) < 0.01); // a point already there: move it rather than stack another
+  if (same >= 0) { env[same].g = gain; return same; }
+  let i = env.findIndex(q => q.t > p.t);
+  if (i < 0) i = env.length;
+  env.splice(i, 0, p);
   return i;
 }
-function updateCurveBadges() { for (const t of S.tracks) t.lane?.querySelector('.has-curve')?.toggleAttribute('hidden', !t.env.length); }
+function updateCurveBadges() { for (const t of S.tracks) t.lane?.querySelector('.has-curve')?.toggleAttribute('hidden', !hasAnyCurve(t)); }
 let reschedQueued = false;
 function rescheduleCurves() {
   if (!S.playing || reschedQueued) return;
@@ -1168,7 +1280,7 @@ function rescheduleCurves() {
     for (const t of S.tracks) scheduleEnv(t, when, from);
   });
 }
-function curvesChanged(t) { if (t) drawLane(t); updateCurveBadges(); rescheduleCurves(); ContourProduct.changed(); }
+function curvesChanged(t) { if (t) drawLane(t); updateCurveBadges(); rescheduleCurves(); applyAutomation(true); ContourProduct.changed(); }
 /** Schedule a track's curve sample-accurately from `from` seconds (song time) at `when` (context time), unrolling loops. */
 function scheduleEnv(t, when, from) {
   const p = t.envNode?.gain;
@@ -1188,6 +1300,28 @@ function scheduleEnv(t, when, from) {
     pos = a; at = tEnd;
     p.setValueAtTime(envAt(env, a), at);
   }
+}
+/** "Volume ▾" on a lane while Curves is on: choose what this lane's curve controls. */
+function ensureAutoPill(t, c, editable) {
+  const host = c.parentElement;
+  if (!host) return;
+  let b = host.querySelector(':scope > .auto-pill');
+  if (!editable) { b?.remove(); return; }
+  if (!b) {
+    b = document.createElement('button');
+    b.type = 'button'; b.className = 'auto-pill';
+    b.title = 'Choose what this lane’s curve controls';
+    b.addEventListener('mousedown', e => e.stopPropagation());
+    b.addEventListener('click', e => { e.stopPropagation(); pickAutoKey(e, t); });
+    host.append(b);
+  }
+  const label = `${autoLabel(autoKeyOf(t))} ▾`;
+  if (b.textContent !== label) b.textContent = label;
+}
+function pickAutoKey(e, t) {
+  openMenu(e, AUTO_KEYS.map(k => [`${autoLabel(k)}${(k === 'volume' ? t.env.length : t.auto?.[k]?.length) ? '  •' : ''}${k === autoKeyOf(t) ? '  ✓' : ''}`, () => {
+    t.autoKey = k; S.sel = null; drawLane(t); status(`${t.label}: the curve now controls ${autoLabel(k).toLowerCase()}`);
+  }]));
 }
 function showReadout(e, text) { const r = $('readout'); r.textContent = text; r.style.left = e.clientX + 'px'; r.style.top = e.clientY + 'px'; r.hidden = false; }
 function openMenu(e, items) {
@@ -1211,11 +1345,11 @@ function attachCurveEditing(c, t, isGroup) {
     if (!S.curves || isGroup || e.button !== 0) { if (e.button === 0) seekTo(p.time); return; }
     e.preventDefault();
     let idx = hitPoint(t, p.x, p.y, p.W, p.H);
-    if (e.altKey) { if (idx >= 0) { t.env.splice(idx, 1); S.sel = null; curvesChanged(t); } return; }
-    if (idx < 0) idx = insertPoint(t, p.time, yToGain(p.y, p.H));
+    if (e.altKey) { if (idx >= 0) { curveOf(t).splice(idx, 1); S.sel = null; curvesChanged(t); } return; }
+    if (idx < 0) idx = insertPoint(t, p.time, gOf(t, p.y, p.H));
     S.sel = { t, idx };
     S.drag = { t, idx, c };
-    showReadout(e, `${fmtPrecise(t.env[idx].t)}   ${dbText(t.env[idx].g)}`);
+    showReadout(e, `${fmtPrecise(curveOf(t)[idx].t)}   ${textOf(t, curveOf(t)[idx].g)}`);
     curvesChanged(t);
   });
   c.addEventListener('mousemove', e => {
@@ -1226,7 +1360,7 @@ function attachCurveEditing(c, t, isGroup) {
     S.hover = idx >= 0 ? { t, idx } : null;
     c.style.cursor = idx >= 0 ? 'grab' : '';
     if (idx !== was) drawLane(t);
-    if (idx >= 0) showReadout(e, dbText(t.env[idx].g)); else hideReadout();
+    if (idx >= 0) showReadout(e, textOf(t, curveOf(t)[idx].g)); else hideReadout();
   });
   c.addEventListener('mouseleave', () => { if (S.drag) return; if (S.hover?.t === t) { S.hover = null; drawLane(t); } hideReadout(); });
   c.addEventListener('contextmenu', e => {
@@ -1234,24 +1368,26 @@ function attachCurveEditing(c, t, isGroup) {
     if (isGroup) return;
     const p = local(e), idx = hitPoint(t, p.x, p.y, p.W, p.H);
     const items = clipMenuItems(t, p.time);
-    if (idx >= 0) items.push(['Delete point', () => { t.env.splice(idx, 1); S.sel = null; curvesChanged(t); }]);
-    if (!S.curves) items.push(['Edit volume curves', () => $('curves').click()]);
-    if (t.env.length) items.push([`Clear ${t.label} curve`, () => { t.env = []; S.sel = null; curvesChanged(t); }]);
-    if (S.tracks.some(x => x.env.length)) items.push(['Clear all curves', () => { S.tracks.forEach(x => (x.env = [])); S.sel = null; drawStudio(); curvesChanged(); }]);
+    if (idx >= 0) items.push(['Delete point', () => { curveOf(t).splice(idx, 1); S.sel = null; curvesChanged(t); }]);
+    if (!S.curves) items.push(['Edit curves', () => $('curves').click()]);
+    items.push([`Curve controls: ${autoLabel(autoKeyOf(t))}…`, () => pickAutoKey(e, t)]);
+    if (curveOf(t).length) items.push([`Clear ${t.label} ${autoLabel(autoKeyOf(t)).toLowerCase()} curve`, () => { setCurve(t, []); if (autoKeyOf(t) !== 'volume' && t.fxBase?.[autoKeyOf(t)] !== undefined) window.ContourSound?.setFx(t, { [autoKeyOf(t)]: t.fxBase[autoKeyOf(t)] }, false); S.sel = null; curvesChanged(t); }]);
+    if (S.tracks.some(hasAnyCurve)) items.push(['Clear all curves', () => { S.tracks.forEach(x => { x.env = []; x.auto = {}; }); S.sel = null; drawStudio(); curvesChanged(); }]);
     if (items.length) openMenu(e, items);
   });
 }
 window.addEventListener('mousemove', e => {
   const d = S.drag;
   if (!d) return;
-  const r = d.c.getBoundingClientRect(), env = d.t.env, p = env[d.idx];
+  const r = d.c.getBoundingClientRect(), env = curveOf(d.t), p = env[d.idx];
   const prev = env[d.idx - 1], next = env[d.idx + 1];
   const time = viewStart() + ((e.clientX - r.left) / r.width) * viewSpan();
   p.t = clamp(time, prev ? prev.t + 0.001 : 0, next ? next.t - 0.001 : duration());
-  let g = yToGain(e.clientY - r.top, r.height);
-  if (!e.shiftKey && g > 0 && Math.abs(20 * Math.log10(g)) < 0.75) g = 1; // snap to 0 dB; hold Shift for fine moves
+  let g = gOf(d.t, e.clientY - r.top, r.height);
+  if (autoKeyOf(d.t) === 'volume') { if (!e.shiftKey && g > 0 && Math.abs(20 * Math.log10(g)) < 0.75) g = 1; } // snap to 0 dB; hold Shift for fine moves
+  else if (!e.shiftKey && Math.abs(g - restOf(d.t)) < 0.02) g = restOf(d.t); // snap to the control's setting
   p.g = g;
-  showReadout(e, `${fmtPrecise(p.t)}   ${dbText(p.g)}`);
+  showReadout(e, `${fmtPrecise(p.t)}   ${textOf(d.t, p.g)}`);
   drawLane(d.t);
   rescheduleCurves();
 });
@@ -1274,8 +1410,8 @@ function attachCurveKeys(c, t, isGroup) {
   c.addEventListener('keydown', e => {
     if (isGroup || !S.curves) return;
     const sel = S.sel?.t === t ? S.sel.idx : -1;
-    const env = t.env, step = e.shiftKey ? 0.1 : 0.5;
-    const announce = i => { if (env[i]) status(`${t.label}: point at ${fmtPrecise(env[i].t)}, ${dbText(env[i].g)}`); };
+    const env = curveOf(t), step = e.shiftKey ? 0.1 : 0.5;
+    const announce = i => { if (env[i]) status(`${t.label}: point at ${fmtPrecise(env[i].t)}, ${textOf(t, env[i].g)}`); };
     let handled = true;
     if (e.key === 'Enter') {
       const pos = currentPos(), idx = insertPoint(t, pos, envAt(env, pos));
@@ -1286,9 +1422,9 @@ function attachCurveKeys(c, t, isGroup) {
         S.sel = { t, idx: next }; drawLane(t); announce(next);
       }
     } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && sel >= 0) {
-      const p = env[sel], db = p.g > 0 ? 20 * Math.log10(p.g) : DB_MIN;
-      const nd = clamp(db + (e.key === 'ArrowUp' ? step : -step), DB_MIN, DB_MAX);
-      p.g = nd <= DB_MIN ? 0 : Math.pow(10, nd / 20);
+      const p = env[sel];
+      if (autoKeyOf(t) !== 'volume') p.g = clamp(p.g + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 0.01 : 0.05), 0, 1);
+      else { const db = p.g > 0 ? 20 * Math.log10(p.g) : DB_MIN, nd = clamp(db + (e.key === 'ArrowUp' ? step : -step), DB_MIN, DB_MAX); p.g = nd <= DB_MIN ? 0 : Math.pow(10, nd / 20); }
       curvesChanged(t); announce(sel);
     } else if ((e.key === ',' || e.key === '.') && sel >= 0) {
       const p = env[sel], prev = env[sel - 1], next = env[sel + 1], dt = (e.shiftKey ? 1 : 0.1) * (e.key === '.' ? 1 : -1);
@@ -1416,7 +1552,7 @@ function stop(reset = false, at = null) {
   S.nodes = [];
   for (const t of S.tracks) { t.envNode = t.fxNode = t.send = t.gain = t.panner = t.analyser = null; t.level = 0; }
   cancelAnimationFrame(S.raf);
-  ['play', 'simple-play', 'mash-play','global-play'].forEach(id => { $(id).innerHTML = ICON.play; $(id).setAttribute('aria-label', 'Play');$(id).removeAttribute('aria-busy'); });
+  ['play', 'simple-play', 'mash-play','global-play'].forEach(id => { setPlayIcon($(id), false); $(id).setAttribute('aria-label', 'Play');$(id).removeAttribute('aria-busy'); });
   frame();
 }
 /** Create and start one track's nodes at context time `when`, song position `offset`. */
@@ -1454,7 +1590,7 @@ function startTrack(t, when, offset) {
 async function play(opts = {}) {
   if (!S.source || S.playing || S.starting) return;
   const request= S.playRequest=(S.playRequest||0)+1; S.starting=true;
-  ['play','simple-play','mash-play','global-play'].forEach(id=>{$(id).innerHTML=ICON.pause;$(id).setAttribute('aria-label','Cancel playback loading');$(id).setAttribute('aria-busy','true');});
+  ['play','simple-play','mash-play','global-play'].forEach(id=>{setPlayIcon($(id), true);$(id).setAttribute('aria-label','Cancel playback loading');$(id).setAttribute('aria-busy','true');});
   try {
     await ensureBuffers();
     if(request!==S.playRequest)return;
@@ -1475,7 +1611,11 @@ async function play(opts = {}) {
     if (S.fxReady && !S.limiter) {
       S.limiter = new AudioWorkletNode(S.ctx, 'contour-limiter', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2] });
       S.master.disconnect(S.ctx.destination);
-      S.master.connect(S.limiter).connect(S.ctx.destination);
+      // mastering sits between the mix and the safety limiter (as in the export)
+      S.masterFx = new AudioWorkletNode(S.ctx, 'contour-stem-fx', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' });
+      S.masterTrim = S.ctx.createGain();
+      S.master.connect(S.masterFx).connect(S.masterTrim).connect(S.limiter).connect(S.ctx.destination);
+      applyMastering();
       S.reverbIn = S.ctx.createGain();
       S.reverb = new AudioWorkletNode(S.ctx, 'contour-reverb', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2] });
       S.reverbIn.connect(S.reverb).connect(S.master);
@@ -1492,7 +1632,7 @@ async function play(opts = {}) {
     S.started = when;
     S.offset = S.pos;
     S.playing = true;
-    ['play', 'simple-play', 'mash-play','global-play'].forEach(id => { $(id).innerHTML = ICON.pause; $(id).setAttribute('aria-label', 'Pause');$(id).removeAttribute('aria-busy'); });
+    ['play', 'simple-play', 'mash-play','global-play'].forEach(id => { setPlayIcon($(id), true); $(id).setAttribute('aria-label', 'Pause');$(id).removeAttribute('aria-busy'); });
     tick();
   } catch (e) {
     if(request!==S.playRequest)return;
@@ -1529,9 +1669,9 @@ function frame() {
     if (t.meterEl) t.meterEl.style.height = (t.level * 100).toFixed(0) + '%';
   }
   const mm = $('master-meter').getContext('2d'), ml = S.playing ? level(S.masterAn) : 0;
-  mm.clearRect(0, 0, 80, 10); mm.fillStyle = 'rgba(173,205,250,.12)'; mm.fillRect(0, 4, 80, 2);
+  mm.clearRect(0, 0, 80, 10); mm.fillStyle = lineA(.12); mm.fillRect(0, 4, 80, 2);
   mm.fillStyle = ml > 0.95 ? '#e0846f' : ACCENT; mm.fillRect(0, 4, 80 * ml, 2);
-  if (S.mode === 'studio' && S.playing && S.zoom) {
+  if (S.mode === 'studio' && S.playing && S.zoom > 0.01) {
     const start = viewStart(), span = viewSpan();
     if (p > start + span * 0.92 || p < start) { S.viewStart = p - span * 0.08; drawStudio(); }
   }
@@ -1589,8 +1729,8 @@ document.addEventListener('keydown', e => {
   if (e.target.closest('input[type=range]') && /^Arrow/.test(e.key)) return;
   if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) { e.preventDefault(); saveProject(e.shiftKey); return; }
   if ((e.ctrlKey || e.metaKey) && (e.key === 'o' || e.key === 'O')) { e.preventDefault(); openProject(); return; }
-  if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) { e.preventDefault(); setZoom(S.zoom + 1); return; }
-  if ((e.ctrlKey || e.metaKey) && e.key === '-') { e.preventDefault(); setZoom(S.zoom - 1); return; }
+  if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) { e.preventDefault(); setZoom((VIEW.zoom ?? S.zoom) + 1); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key === '-') { e.preventDefault(); setZoom((VIEW.zoom ?? S.zoom) - 1); return; }
   if (e.ctrlKey || e.metaKey) return;
   if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) togglePlay(); }
   else if (e.key === '0') { playAll(); mashRowState?.(); }
@@ -1611,10 +1751,18 @@ function renderExportList() {
   const box=$('export-list');
   const items=S.tracks.filter(t=>t.id!=='original');
   if(!items.length){box.innerHTML='<p class="dim">Separate a song first.</p>';return;}
-  box.replaceChildren(...items.map(t=>{
+  const rows=items.map(t=>{
     const label=document.createElement('label'),input=document.createElement('input'); input.type='checkbox';input.value=t.id;input.checked=t.exportSelected ?? t.leaf;
-    input.onchange=()=>{t.exportSelected=input.checked;};label.append(input,document.createTextNode(t.label));return label;
-  }));
+    label.className='exp-item'; label.style.setProperty('--c',t.color||'#9aa8b2');
+    const box=document.createElement('span'); box.className='exp-box'; box.setAttribute('aria-hidden','true');
+    box.innerHTML='<svg viewBox="0 0 12 12"><path d="M2.6 6.3l2.2 2.2 4.6-4.9"/></svg>';
+    const name=document.createElement('span'); name.className='exp-name'; name.textContent=t.label;
+    input.onchange=()=>{t.exportSelected=input.checked;};label.append(input,box,name);return label;
+  });
+  const tools=document.createElement('div'); tools.className='exp-tools';
+  for(const [txt,val] of [['All',true],['None',false]]){const b=document.createElement('button');b.type='button';b.className='exp-tool';b.textContent=txt;
+    b.onclick=()=>{box.querySelectorAll('.exp-item input').forEach(i=>{i.checked=val;i.dispatchEvent(new Event('change'));});};tools.append(b);}
+  box.replaceChildren(tools,...rows);
 }
 function rangeArgs() {
   if (!$('range-only').checked) return [null, null];
@@ -1627,7 +1775,9 @@ async function runExport(ids, dir, format, rate, protect, range) {
   try {
     const envelopes = {};
     if ($('apply-curves')?.checked) for (const t of S.tracks) if (t.env.length && ids.includes(t.id)) envelopes[t.id] = t.env.map(p => [p.t, p.g]);
-    const files = await invoke('export', { ids, dir, format, rate, protect, start: range ? range[0] : null, end: range ? range[1] : null, envelopes, clips: allClipPayloads(ids), labels: Object.fromEntries(S.tracks.map(t => [t.id, t.label])), fx: Object.fromEntries(S.tracks.map(t => [t.id, t.fx])) });
+    const auto = {};
+    if ($('apply-curves')?.checked) for (const t of S.tracks) if (ids.includes(t.id)) { const a = autoPayload(t); delete a.pan; if (Object.keys(a).length) auto[t.id] = a; }
+    const files = await invoke('export', { ids, dir, format, rate, protect, start: range ? range[0] : null, end: range ? range[1] : null, envelopes, auto, clips: allClipPayloads(ids), labels: Object.fromEntries(S.tracks.map(t => [t.id, t.label])), fx: Object.fromEntries(S.tracks.map(t => [t.id, { ...t.fx, ...(t.fxBase || {}) }])) });
     S.lastExport = files[0];
     $('reveal').hidden = $('simple-reveal').hidden = false;
     status(`Saved ${files.length} file${files.length > 1 ? 's' : ''}`);
@@ -1648,7 +1798,8 @@ $('export').onclick = async () => {
 };
 $('bounce').onclick = async () => {
   if (S.nullTest) return toast('Turn off the null test before bouncing a mix.');
-  const parts = S.tracks.map(t => ({ id: t.id, gain: gainFor(t), pan: t.pan, envelope: $('apply-curves').checked ? t.env.map(p => [p.t, p.g]) : [], clips: clipsPayload(t), fx: t.fx })).filter(p => p.gain > 0);
+  const curvesOn = $('apply-curves').checked;
+  const parts = S.tracks.map(t => ({ id: t.id, gain: gainFor(t), pan: t.pan, envelope: curvesOn ? t.env.map(p => [p.t, p.g]) : [], clips: clipsPayload(t), fx: { ...t.fx, ...(t.fxBase || {}) }, auto: curvesOn ? autoPayload(t) : {} })).filter(p => p.gain > 0);
   if (!parts.length) return toast('Nothing is audible. Unmute at least one lane.');
   const range = rangeArgs();
   if (range === undefined) return;
@@ -1658,7 +1809,7 @@ $('bounce').onclick = async () => {
   try {
     const file = await invoke('export_mix', {
       parts, name: 'Mix', dir, format: $('format').value, rate: $('rate').value ? +$('rate').value : null,
-      protect: $('protect').checked, start: range[0], end: range[1],
+      protect: $('protect').checked, start: range[0], end: range[1], ...masterPayload(),
     });
     S.lastExport = file;
     $('reveal').hidden = false;
@@ -1679,7 +1830,7 @@ async function renderModels() {
   for (const m of list) {
     const row = document.createElement('div');
     row.className = 'model-row';
-    row.innerHTML = `<span class="${m.present ? 'ok' : ''}">${m.present ? '●' : '○'}</span><span>${m.label}<br><small>${m.id}</small></span><small>${m.role}</small><small>${mb(m.size)}</small>`;
+    row.innerHTML = `<span class="${m.present ? 'ok' : ''}">${window.ContourIcons?.svg(m.present ? 'ready' : 'missing') || (m.present ? '●' : '○')}</span><span>${m.label}<br><small>${m.id}</small></span><small>${m.role}</small><small>${mb(m.size)}</small>`;
     const b = document.createElement('button');
     b.textContent = m.present ? 'Delete' : 'Download';
     b.disabled = S.busy || S.preflighting || MASH.pending;
@@ -1719,7 +1870,7 @@ function projectState() {
     version: 2, sessionKind: S.kind === 'rendered-mashup' ? 'mashup' : S.kind, mashup: S.kind === 'mashup' ? { settings: { ...(MASH.result?.settings || MASH.settings) }, a: MASH.result?.a, b: MASH.result?.b, plan: MASH.result?.plan, rendered: true } : S.mashProvenance || null, exportOptions:{format:$('format').value,rate:$('rate').value,protect:$('protect').checked,applyCurves:$('apply-curves').checked,rangeOnly:$('range-only').checked}, mode: S.kind === 'mashup' ? 'studio' : S.mode, goal: S.goal, quality: S.quality, instruments: S.instruments,
     lead: $('lead-backing').checked, dereverb: $('dereverb').checked,
     tracks: S.tracks.map(t => ({ id: t.id, label: t.label, kind: t.kind, leaf: t.leaf, mute: t.mute, solo: t.solo, vol: t.vol, pan: t.pan, env: t.env.map(p => [p.t, p.g]), clips: clipsEdited(t) ? t.clips.map(c => ({ ...c })) : null, height: t.height || null, fx: { ...t.fx }, exportSelected:t.exportSelected ?? t.leaf })), xfade: S.xfade, lyrics: (typeof LY !== 'undefined' && LY.data) ? { language: LY.data.language, lines: LY.data.lines } : null,
-    region: S.region, loop: S.loop, zoom: S.zoom, viewStart: S.viewStart, collapsed: [...S.collapsed], separated: S.separated,
+    region: S.region, loop: S.loop, zoom: S.zoom, viewStart: S.viewStart, mastering: S.mastering, collapsed: [...S.collapsed], separated: S.separated,
   };
 }
 async function saveProject(saveAs = false) {
@@ -1766,7 +1917,7 @@ async function openProject(path) {
     S.xfade = typeof ui.xfade === 'number' ? ui.xfade : 30;
     if (typeof LY !== 'undefined') { LY.data = ui.lyrics ? { ...ui.lyrics, for: res.source.path } : null; }
     S.separated = res.stems.length > 0;
-    S.region = ui.region || null; S.loop = !!ui.loop; S.zoom = ui.zoom || 0; S.viewStart = ui.viewStart || 0;
+    S.region = ui.region || null; S.loop = !!ui.loop; S.zoom = ui.zoom || 0; S.viewStart = ui.viewStart || 0; S.mastering = ui.mastering || 'off'; applyMastering();
     S.collapsed = new Set(ui.collapsed || []);
     $('loop').setAttribute('aria-pressed', String(S.loop));
     if (ui.goal) { S.goal = ui.goal; setRadio('.tiles', 'goal', S.goal); }
@@ -2108,6 +2259,27 @@ $('mash-again').onclick = async () => {
   } catch (e) { toast('Could not reset: ' + e); }
   finally { S.preflighting = false; availability(); refreshNeeds(); }
 };
+/** Close the song: every mode back to its blank state. Asks first only if there are unsaved changes. */
+async function closeSong() {
+  if (S.busy || S.preflighting) return;
+  if (!S.source && !MASH.a && !MASH.b) return;
+  S.preflighting = true; availability();
+  try {
+    if (S.source && S.savedMix !== mixFingerprint() && !await confirmAction('Close this song?', 'Unsaved changes will be lost. Save your project first if you want to keep them.', 'Close song')) return;
+    if (typeof K !== 'undefined' && K.singing && typeof finishSinging === 'function') await finishSinging(true); // a take in progress is cancelled cleanly
+    stop();
+    await invoke('clear_audio');
+    resetSessionView('song'); clearMashDraft(); S.source = null; S.tracks = []; S.separated = false; S.savedMix = '';
+    $('drop').classList.remove('loaded'); $('now-name').textContent = 'No song loaded'; $('now-meta').textContent = '';
+    document.dispatchEvent(new CustomEvent('contour:closed'));
+    renderAll(); frame(); ContourProduct.session(); status('Ready');
+  } catch (e) { toast('Could not close the song: ' + e); }
+  finally { S.preflighting = false; availability(); refreshNeeds(); }
+}
+$('close-song').onclick = () => closeSong();
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'w' && !e.target.closest?.('input,textarea,select,[contenteditable]')) { e.preventDefault(); closeSong(); }
+});
 $('mash-save-project').onclick = () => saveProject(false);
 $('mash-save').onclick = async () => {
   if (S.busy || S.preflighting || MASH.pending || S.kind !== 'mashup') return;

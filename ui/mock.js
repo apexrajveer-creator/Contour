@@ -204,6 +204,18 @@
       return { id: 'rec_' + k, label: 'Recording ' + k, kind: 'lane', leaf: true, peaks: peaks(store['rec_' + k]) };
     },
     sync_stem: async ({ id }) => { await new Promise(r => setTimeout(r, 250)); store.__orig = store.__orig || {}; store.__orig[id] = store.__orig[id] || store[id]; return { stem: { id, label: id, kind: 'stem', leaf: true, peaks: peaks(store[id]) }, moved: 12 }; },
+    yt_available: () => true,
+    yt_search: async ({ query }) => { window.__ytCalls = (window.__ytCalls || 0) + 1; await new Promise(r => setTimeout(r, 600)); if (window.__ytFail) throw 'YouTube is asking to confirm you are not a bot. Try again in a little while, or update yt-dlp.'; return Array.from({ length: 12 }, (_, i) => ({ id: 'demo' + String(i).padStart(7, '0'), title: `${query} (preview result ${i + 1})`, channel: ['Echelon Music', 'Demo Channel', 'Preview Records'][i % 3], duration: 150 + i * 17, thumb: '' })); },
+    yt_download: async () => { for (let k = 0; k <= 20; k++) { emit('dl-progress', { fraction: Math.min(0.9, k / 20 * 0.9), stage: 'Downloading' }); await new Promise(r => setTimeout(r, 70)); } emit('dl-progress', { fraction: 0.95, stage: 'Converting to FLAC' }); await new Promise(r => setTimeout(r, 300)); return 'demo.wav'; },
+    yt_cancel: () => null,
+    yt_update: async () => { await new Promise(r => setTimeout(r, 300)); return 'The downloader is already up to date.'; },
+    cover_art: async () => {
+      if (window.__noCover) return new Uint8Array(0);
+      // a preview cover: an original teal and coral split, so the album colours can be checked
+      const c = new OffscreenCanvas(120, 120), g = c.getContext('2d');
+      g.fillStyle = window.__coverA || '#18aaa0'; g.fillRect(0, 0, 60, 120); g.fillStyle = window.__coverB || '#eb5f50'; g.fillRect(60, 0, 60, 120);
+      return new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer());
+    },
     models_list: () => MODELS, models_required: ({ request }) => MODELS.filter(m => (request.quality === 'max' ? m.id === 'mel_roformer' : m.id === 'voc_ft') || (request.lead_backing && m.id === 'kara_2') || (request.dereverb && m.id === 'reverb_hq') || (request.instruments === 'four' && m.id === 'htdemucs') || (request.instruments === 'six' && m.id === 'htdemucs_6s')),
     models_download: async ({ ids }) => { await new Promise(r => setTimeout(r, 600)); MODELS.filter(m => ids.includes(m.id)).forEach(m => m.present = true); }, models_delete: () => null,
     pcm: ({ id, depth }) => {

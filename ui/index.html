@@ -10,10 +10,11 @@
 </head>
 <body>
 <canvas id="pattern-waves" aria-hidden="true"></canvas>
+<div id="album-glow" aria-hidden="true"></div>
 <div class="app">
   <header class="bar">
     <div class="brand"><span class="brand-name">Contour</span></div>
-    <div class="now" id="now"><span id="now-name">No song loaded</span><span class="now-sub"><span id="now-meta"></span><span class="status" id="status" role="status" aria-live="polite">Ready</span></span></div>
+    <div class="now" id="now"><span id="now-name">No song loaded</span><span class="now-sub"><span id="now-meta"></span><button type="button" class="now-close" id="close-song" hidden title="Close the song and start fresh (Ctrl+W)">Close song</button><span class="status" id="status" role="status" aria-live="polite">Ready</span></span></div>
     <div class="bar-right">
       <div class="mode rubber" role="radiogroup" aria-label="Interface mode">
         <button role="radio" data-mode="simple" aria-checked="true">Simple</button>
@@ -175,7 +176,8 @@
       <button class="toggle" id="tool-split" aria-pressed="false" title="Split tool (C) · S splits at the playhead">Split</button>
       <button class="toggle" id="snap" aria-pressed="true" title="Snap to grid, playhead and clip edges (G) · hold Alt to move freely">Snap</button>
       <button class="toggle" id="curves" aria-pressed="false" title="Draw volume curves on the lanes (A)">Curves</button>
-      <button class="toggle" id="null" aria-pressed="false" title="Plays the original minus the sum of the stems: what the separation missed">Null test</button><button class="toggle rec-btn" id="rec" aria-pressed="false" title="Record from your microphone onto a new lane (R)"><i aria-hidden="true"></i>Rec</button>
+      <button class="toggle" id="mixer-toggle" aria-pressed="false" title="Channel strips, levels and one-click mastering">Mixer</button>
+          <button class="toggle" id="null" aria-pressed="false" title="Plays the original minus the sum of the stems: what the separation missed">Null test</button><button class="toggle rec-btn" id="rec" aria-pressed="false" title="Record from your microphone onto a new lane (R)"><i aria-hidden="true"></i>Rec</button>
       <div class="zoom"><button class="icon-btn" id="zoom-out" aria-label="Zoom out">−</button><span id="zoom-label">Fit</span><button class="icon-btn" id="zoom-in" aria-label="Zoom in">+</button></div>
       <div class="master"><span>Master</span><input type="range" id="volume" min="0" max="100" value="80" aria-label="Master volume"><canvas id="master-meter" width="80" height="10" aria-hidden="true"></canvas></div>
     </footer>
@@ -267,6 +269,14 @@
         <span class="sing-lyrics-status" id="sing-lyrics-status"></span>
         <button class="ghost tiny" id="sing-lyrics-edit" hidden>Edit</button>
       </div>
+      <div class="party" id="party">
+        <label class="switch"><input type="checkbox" id="party-on"><i></i>Party mode</label>
+        <div class="party-panel" id="party-panel" hidden>
+          <ul class="party-singers" id="party-singers"></ul>
+          <div class="party-row"><button type="button" class="ghost tiny" id="party-add">+ Add singer</button><button type="button" class="ghost tiny" id="party-edit" hidden>Edit parts</button></div>
+          <p class="party-parts" id="party-parts"></p>
+        </div>
+      </div>
       <div class="sing-options">
         <label class="sing-opt"><span class="label">Microphone</span><select id="sing-mic"><option value="">Default microphone</option></select></label>
         <label class="sing-opt"><span class="label">Guide vocal</span><input type="range" id="sing-guide" min="0" max="100" value="15"></label>
@@ -283,6 +293,7 @@
         <div class="sing-combo" id="sing-combo" aria-label="Lines in a row"></div>
       </div>
       <div class="sing-rate-layer" id="sing-rate-layer" aria-live="polite"></div>
+      <div class="sing-turn" id="sing-turn" hidden aria-live="polite"></div>
       <div class="seg rubber sing-view" id="sing-view" role="radiogroup" aria-label="Show" hidden>
         <button role="radio" data-view="lyrics" aria-checked="true">Lyrics</button>
         <button role="radio" data-view="notes" aria-checked="false">Notes</button>
@@ -300,6 +311,7 @@
       <p class="sing-verdict" id="sing-verdict"></p>
       <div class="sing-strip" id="sing-strip" aria-label="How each line went" hidden></div>
       <p class="sing-counts" id="sing-counts"></p>
+      <div class="party-board" id="party-board" hidden aria-label="How everyone did"></div>
       <p class="sing-best" id="sing-best"></p>
       <div class="sing-stats" id="sing-stats"></div>
       <section class="tune" id="tune" hidden aria-label="Tune your take">
@@ -353,6 +365,11 @@
 <div class="modal" id="models-modal" hidden>
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="models-title">
     <div class="sheet-head"><div><h2 id="models-title">Settings</h2><p class="dim" id="models-dir"></p></div><button class="icon-btn" id="close-models" aria-label="Close"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button></div>
+    <section class="sheet-section">
+      <h3>Appearance</h3>
+      <label class="switch"><input type="checkbox" id="setting-album"><i></i>Album colours</label>
+      <p class="dim setting-note">Contour takes on each song's colour, from its cover art or, without one, from its sound.</p>
+    </section>
     <section class="sheet-section">
       <h3>Export</h3>
       <div class="setting-row"><span>Export folder</span><span class="setting-value" id="setting-export-dir"></span><button class="ghost" id="setting-change-dir">Change…</button></div>
@@ -420,6 +437,35 @@
   <div class="palette-box"><input id="palette-input" type="text" placeholder="Type a command…" aria-label="Search commands" autocomplete="off" spellcheck="false">
   <ul id="palette-list" role="listbox"></ul><p class="palette-hint"><kbd>↑</kbd><kbd>↓</kbd> choose · <kbd>Enter</kbd> run · <kbd>Esc</kbd> close</p></div>
 </div>
+<div class="modal parts-editor" id="parts-editor" hidden role="dialog" aria-label="Who sings what">
+  <div class="sheet"><h2>Who sings what</h2><p class="dim">Click a line to pass it to the next singer. The chorus is everyone together.</p>
+  <div class="parts-list" id="parts-list"></div>
+  <div class="sing-actions"><button class="ghost" id="parts-auto">Share out automatically</button><button class="primary" id="parts-done">Done</button></div></div>
+</div>
+<div class="yt-sheet yt-terms" id="yt-terms" hidden role="dialog" aria-modal="true" aria-labelledby="yt-terms-title">
+  <div class="yt-box">
+    <div class="yt-terms-body">
+      <h2 id="yt-terms-title">Before you download</h2>
+      <p class="dim">Song search uses YouTube through the open-source tool yt-dlp. Please read and accept these terms to use it.</p>
+      <ol>
+        <li><b>Personal use only.</b> Downloads are for your own private listening, practice and creative work on this computer.</li>
+        <li><b>Only download what you have the right to.</b> That means music you own, that is in the public domain, that is shared under a licence allowing downloads, or that you have the rights holder's permission to download.</li>
+        <li><b>You are responsible for following the law.</b> Copyright rules differ between countries. You are responsible for making sure your downloads are legal where you live, and for following YouTube's Terms of Service.</li>
+        <li><b>No sharing or selling.</b> Do not upload, share, distribute or sell downloaded music, or anything made from it, without the rights holder's permission.</li>
+        <li><b>Provided as is.</b> This feature depends on third-party services that can change or stop working at any time. It comes without any warranty, and Echelon and Rajveer Raj are not responsible for how it is used.</li>
+      </ol>
+      <label class="yt-agree"><input type="checkbox" id="yt-agree"><span>I understand and agree to these terms.</span></label>
+    </div>
+    <div class="yt-terms-actions"><button type="button" class="ghost" id="yt-terms-cancel">Cancel</button><button type="button" class="primary" id="yt-terms-accept" disabled>Accept</button></div>
+  </div>
+</div>
+<div class="yt-sheet" id="yt-sheet" hidden role="dialog" aria-label="Search songs">
+  <div class="yt-box">
+    <div class="yt-head"><input id="yt-query" type="search" placeholder="Search for a song or artist" autocomplete="off" spellcheck="false" aria-label="Search songs"><button type="button" class="primary" id="yt-search-go">Search</button><button type="button" class="icon-btn yt-x" id="yt-close" aria-label="Close">×</button></div>
+    <ul class="yt-results" id="yt-results"></ul>
+    <div class="yt-foot"><p class="yt-note" id="yt-note"></p><button type="button" class="yt-terms-link" id="yt-terms-link">Terms</button></div>
+  </div>
+</div>
 <div class="select-box" id="select-box" hidden aria-hidden="true"></div>
 <div class="toast" id="toast" role="alert" hidden></div>
 <div class="menu" id="menu" role="menu" hidden></div>
@@ -437,5 +483,11 @@
 <script src="sound.js"></script>
 <script src="livetune.js"></script>
 <script src="polish.js"></script>
+<script src="fluid.js"></script>
+<script src="album.js"></script>
+<script src="icons.js"></script>
+<script src="recents.js"></script>
+<script src="mixer.js"></script>
+<script src="downloader.js"></script>
 </body>
 </html>

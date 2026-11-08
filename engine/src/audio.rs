@@ -279,3 +279,29 @@ mod flac_roundtrip {
         }
     }
 }
+
+/// The song's embedded cover art, if it has any: (media type, image bytes). The front cover is
+/// preferred; otherwise the first picture found. Used for the album colours.
+pub fn cover_art(path: &Path) -> Option<(String, Vec<u8>)> {
+    use symphonia::core::meta::{StandardVisualKey, Visual};
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) { hint.with_extension(ext); }
+    let mut format = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).ok()?;
+    let mut best: Option<(bool, String, Vec<u8>)> = None;
+    let mut consider = |v: &Visual| {
+        if v.data.len() < 64 || v.data.len() > 16_000_000 { return; }
+        let front = matches!(v.usage, Some(StandardVisualKey::FrontCover));
+        if best.as_ref().map(|b| front && !b.0).unwrap_or(true) {
+            best = Some((front, v.media_type.clone().unwrap_or_default(), v.data.to_vec()));
+        }
+    };
+    let mut meta = format.metadata();
+    for rev in [meta.current().cloned(), meta.skip_to_latest().cloned()].into_iter().flatten() {
+        rev.media.visuals.iter().for_each(&mut consider);
+        for t in &rev.per_track { t.metadata.visuals.iter().for_each(&mut consider); }
+    }
+    best.map(|(_, m, d)| (m, d))
+}
+

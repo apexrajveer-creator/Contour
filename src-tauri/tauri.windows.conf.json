@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "dll/DirectML.dll": "DirectML.dll",
+      "binaries/FFmpeg-LICENSE.txt": "licenses/FFmpeg-LICENSE.txt",
+      "binaries/FFmpeg-SOURCE.txt": "licenses/FFmpeg-SOURCE.txt"
+    }
+  }
+}
