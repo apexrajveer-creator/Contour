@@ -43,18 +43,56 @@ const NOTE = ['C', 'C♯', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B�
 const centsFolded = (a, b) => { const c = 1200 * Math.log2(a / b); return ((((c + 600) % 1200) + 1200) % 1200) - 600; };
 
 // ───────────────────────── melody → notes ─────────────────────────
+/** Target notes from the melody, segmented the way a singer hears them:
+ *  a short median smooths jitter; dropouts under 70 ms inside a held note are bridged; a new note starts
+ *  only when the pitch moves more than ~0.8 semitone and stays there 50 ms (so vibrato and quick
+ *  ornaments stay one note); fragments under 110 ms join a close neighbour or are dropped; each note's
+ *  pitch is the median of its frames (slides don't drag it off). */
 function buildNotes(hz, fps) {
-  const notes = [];
-  let cur = null;
-  for (let i = 0; i < hz.length; i++) {
-    const m = hz[i] > 0 ? midiOf(hz[i]) : null;
-    if (m != null && cur && Math.abs(m - cur.mid) < 0.75) { cur.end = (i + 1) / fps; cur.sum += m; cur.n++; cur.mid = cur.sum / cur.n; continue; }
-    if (cur && cur.end - cur.start >= 0.08) notes.push(cur);
-    cur = m != null ? { start: i / fps, end: (i + 1) / fps, sum: m, n: 1, mid: m, hit: 0, total: 0, done: false } : null;
+  const n = hz.length, frame = 1 / fps, midi = new Float32Array(n);
+  for (let i = 0; i < n; i++) midi[i] = hz[i] > 0 ? midiOf(hz[i]) : NaN;
+  const sm = new Float32Array(n).fill(NaN), W = 2; // median of 5 voiced frames
+  for (let i = 0; i < n; i++) {
+    if (Number.isNaN(midi[i])) continue;
+    const w = []; for (let k = i - W; k <= i + W; k++) if (k >= 0 && k < n && !Number.isNaN(midi[k])) w.push(midi[k]);
+    w.sort((a, b) => a - b); sm[i] = w[w.length >> 1];
   }
-  if (cur && cur.end - cur.start >= 0.08) notes.push(cur);
-  for (const n of notes) n.midi = Math.round(n.mid);
-  return notes;
+  const bridge = Math.round(0.07 * fps); // bridge short dropouts when the pitch either side agrees
+  for (let i = 1; i < n; i++) {
+    if (!Number.isNaN(sm[i]) || Number.isNaN(sm[i - 1])) continue;
+    let j = i; while (j < n && Number.isNaN(sm[j]) && j - i <= bridge) j++;
+    if (j < n && j - i <= bridge && !Number.isNaN(sm[j]) && Math.abs(sm[j] - sm[i - 1]) < 1) for (let k = i; k < j; k++) sm[k] = (sm[i - 1] + sm[j]) / 2;
+  }
+  const hold = Math.round(0.05 * fps), med = a => { const b = a.slice().sort((x, y) => x - y); return b[b.length >> 1]; };
+  let notes = [], cur = null, away = 0;
+  const close = () => { if (cur) { cur.mid = med(cur.f); cur.end = cur.start + cur.f.length * frame; notes.push(cur); } cur = null; away = 0; };
+  for (let i = 0; i < n; i++) {
+    const m = sm[i];
+    if (Number.isNaN(m)) { close(); continue; }
+    if (!cur) { cur = { start: i * frame, f: [m] }; continue; }
+    const ref = med(cur.f.slice(-12));
+    if (Math.abs(m - ref) > 0.8) {
+      if (++away >= hold) { // a real move: the note ends where the move began
+        const moved = cur.f.splice(cur.f.length - (away - 1), away - 1);
+        close(); cur = { start: (i - moved.length) * frame, f: [...moved, m] };
+      } else cur.f.push(m);
+    } else { away = 0; cur.f.push(m); }
+  }
+  close();
+  const min = 0.11; // fragments: join a close neighbour, otherwise drop
+  for (let k = 0; k < notes.length; k++) {
+    const a = notes[k]; if (a.end - a.start >= min) continue;
+    const prev = notes[k - 1], next = notes[k + 1];
+    const join = [prev, next].filter(b => b && Math.abs(b.mid - a.mid) < 1.5 && Math.min(Math.abs(b.end - a.start), Math.abs(a.end - b.start)) < 0.08)
+      .sort((x, y) => Math.abs(x.mid - a.mid) - Math.abs(y.mid - a.mid))[0];
+    if (join) { join.start = Math.min(join.start, a.start); join.end = Math.max(join.end, a.end); }
+    notes.splice(k, 1); k--;
+  }
+  for (let k = 1; k < notes.length; k++) { // the same note either side of a tiny gap is one note
+    const a = notes[k - 1], b = notes[k];
+    if (Math.round(a.mid) === Math.round(b.mid) && b.start - a.end < 0.12) { a.end = b.end; notes.splice(k, 1); k--; }
+  }
+  return notes.map(o => ({ start: o.start, end: o.end, mid: o.mid, midi: Math.round(o.mid), sum: 0, n: 0, hit: 0, total: 0, done: false }));
 }
 /** Credit for being this many cents from the melody: full within 80, fading to none at 250. */
 function credit(c) { return c <= 80 ? 1 : c <= 150 ? 1 - ((c - 80) / 70) * 0.6 : c <= 250 ? 0.4 * (1 - (c - 150) / 100) : 0; }
@@ -68,7 +106,8 @@ function refAt(t) {
   if (!K.melody) return 0;
   const i = Math.round(t * K.fps);
   // best voiced reference within ±60 ms (a little slack for timing)
-  for (const d of [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6]) { const v = K.melody[i + d]; if (v > 0) return v; }
+  const keyMul = Math.pow(2, (S.key || 0) / 12); // sing it higher or lower: the targets move with the key
+  for (const d of [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6]) { const v = K.melody[i + d]; if (v > 0) return v * keyMul; }
   return 0;
 }
 
@@ -88,8 +127,8 @@ function karaokeGain(t) {
 // ───────────────────────── setup screen ─────────────────────────
 const hasVocals = () => S.tracks.some(t => t.id === 'vocals' || t.id === 'lead');
 function singRefresh() {
-  const songName = S.source?.name?.replace(/\.[^.]+$/, '') || '';
-  $('sing-song').textContent = songName || 'Choose a song';
+  $('sing-song').textContent = S.source ? songLabel(S.source.name) : 'Choose a song';
+  $('sing-song').title = S.source?.name || '';
   const writing = !!(typeof LY !== 'undefined' && LY.running);
   const failed = !!(typeof LY !== 'undefined' && LY.failed && !lyricsReady());
   $('sing-start').disabled = !S.source || S.busy || writing;
@@ -120,6 +159,13 @@ function cleanMelody(raw, fps) {
   if (lines.length) {
     const keep = new Uint8Array(n);
     for (const l of lines) keep.fill(1, Math.max(0, Math.floor((l.start - 0.25) * fps)), Math.min(n, Math.ceil((l.end + 0.35) * fps)));
+    // inside a line, a stretch far from every word (more than 0.45 s) is between words: no notes there
+    const words = lines.flatMap(l => l.words || []);
+    if (words.length) {
+      const near = new Uint8Array(n);
+      for (const w of words) near.fill(1, Math.max(0, Math.floor((w.start - 0.45) * fps)), Math.min(n, Math.ceil(((w.end ?? w.start + 0.3) + 0.45) * fps)));
+      for (let i = 0; i < n; i++) if (keep[i] && !near[i]) keep[i] = 0;
+    }
     for (let i = 0; i < n; i++) if (!keep[i]) m[i] = 0;
   }
   const voc = (track('vocals') || track('lead'))?.buffer, inst = track('instrumental')?.buffer;
@@ -160,13 +206,29 @@ function refreshMelody() {
   const lo = mids.length ? mids[Math.floor(mids.length * 0.03)] : 55, hi = mids.length ? mids[Math.floor(mids.length * 0.97)] : 72;
   K.low = Math.min(lo - 3, hi - 15); K.high = Math.max(hi + 3, K.low + 18);
 }
+/** The lead singer's melody (backing vocals and harmonies removed), computed after the lyrics so the two
+ *  never compete for the GPU. Replaces the target notes when ready; mid-song it waits until you finish. */
+async function refineMelody() {
+  const song = S.source?.path;
+  if (!song || K.leadFor === song || K.leadBusy || !K.rawMelody || K.melodyFor !== song) return;
+  K.leadBusy = true;
+  try {
+    const m = await invoke('lead_melody', { device: $('device')?.value || 'auto' });
+    if (S.source?.path !== song || !m?.hz?.length) return;
+    K.leadFor = song;
+    const apply = () => { if (S.source?.path !== song) return; K.rawMelody = Float32Array.from(m.hz); K.melodySource = 'lead'; refreshMelody(); singRefresh?.(); };
+    if (K.singing) K.leadPending = apply; else apply();
+  } catch (e) { ContourDiag?.log('warn', `lead melody: ${e}`); }
+  finally { K.leadBusy = false; }
+}
 async function loadMelody() {
   if (!hasVocals()) return false;
   if (K.melody && K.melodyFor === S.source?.path) return true;
   status('Reading the melody', 'busy');
   const m = await invoke('vocal_melody');
-  K.rawMelody = Float32Array.from(m.hz); K.fps = m.fps; K.key = m.key; K.melodyFor = S.source?.path;
+  K.rawMelody = Float32Array.from(m.hz); K.fps = m.fps; K.key = m.key; K.melodyFor = S.source?.path; K.melodySource = 'vocals'; K.leadFor = null;
   refreshMelody();
+  if (!LY.running) setTimeout(refineMelody, 500); // lyrics already there (cached): refine now
   status('Ready to sing');
   singRefresh();
   return true;
@@ -215,7 +277,7 @@ async function startSinging() {
   const keep = (frame, data) => {
     if (!K.recording) return;
     if (K.recFrame0 == null && !S.playing) return; // start with the song
-    if (K.recFrame0 == null) { K.recFrame0 = frame; K.recSong = S.offset + (frame / K.rate - S.started); }
+    if (K.recFrame0 == null) { K.recFrame0 = frame; K.recSong = S.offset + (frame / K.rate - S.started) * (S.rate || 1); }
     K.rec.push({ frame, data });
   };
   try {
@@ -236,7 +298,7 @@ async function startSinging() {
   K.stats = { on: 0, total: 0, streak: 0, best: 0, notesHit: 0, notesDone: 0 };
   resetLineScoring();
   K.trail = []; K.finished = false; K.takeReady = false; K.listen = false;
-  K.active = true; K.singing = true; K.recording = true;
+  K.active = true; K.singing = true; K.recording = true; K.recRate = S.rate || 1;
   stop(); S.pos = 0; applyMix();
   $('sing-setup').hidden = true; $('sing-results').hidden = true; $('sing-stage').hidden = false;
   $('sing-vocals').value = $('sing-guide').value;
@@ -340,6 +402,7 @@ function drawSing(t) {
 async function finishSinging(cancelled = false) {
   if (!K.singing) return;
   K.singing = false;
+  if (K.leadPending) { const f = K.leadPending; K.leadPending = null; setTimeout(f, 0); } // the refined melody waited for the song to end
   cancelAnimationFrame(K.raf);
   stop(true);
   try { K.proc?.port?.postMessage('stop'); } catch { /* not a worklet */ }
@@ -380,6 +443,7 @@ async function finishSinging(cancelled = false) {
     ContourProduct.audioChanged?.(); // the take is new audio: recovery saves it, not just the mix
     K.takeReady = true;
     $('sing-listen').disabled = $('sing-save').disabled = $('sing-studio').disabled = $('sing-tune').disabled = $('sing-save-song').disabled = false;
+    if ((K.recRate || 1) !== 1) { $('sing-listen').disabled = $('sing-save').disabled = $('sing-studio').disabled = $('sing-tune').disabled = $('sing-save-song').disabled = true; status('A practice run at a different speed: set the speed back to 100% to keep a take'); }
   } catch (e) { toast(`Couldn't keep the take: ${e}`); }
 }
 async function listenBack() {
@@ -758,7 +822,7 @@ async function runLyrics({ auto = false } = {}) {
       if (!auto) toast(String(e));
     }
   } finally {
-    if (job === LY.job) { LY.running = false; $('sing-lyrics-get').disabled = false; lyricsStatus(); singRefresh(); }
+    if (job === LY.job) { LY.running = false; $('sing-lyrics-get').disabled = false; lyricsStatus(); singRefresh(); refineMelody(); }
   }
 }
 /** Lyrics without asking: cached ones at once, otherwise a background job once the vocals exist. */

@@ -122,7 +122,7 @@
     requestAnimationFrame(tick);
   }
   function toggle(on = panel.hidden) {
-    panel.hidden = !on;
+    if (window.ContourMotion) ContourMotion.show(panel, on); else panel.hidden = !on; // fades in and out like every other panel
     btn.setAttribute('aria-pressed', String(on));
     timeline.classList.toggle('mixer-on', on);
     if (on) { render(); requestAnimationFrame(tick); }

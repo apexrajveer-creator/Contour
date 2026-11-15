@@ -15,7 +15,9 @@ const XFADES = [['Off', 0], ['Short', 10], ['Smooth', 30], ['Long', 120]]; // cr
 
 // ───────────────────────── model ─────────────────────────
 const clipEditable = t => !!t && (t.leaf || t.id === 'original');
-const clipLen = c => c.src1 - c.src0;
+// rate: source seconds per timeline second (a stretched clip; absent = 1). Timeline ↔ source: × rate.
+const rateOf = c => c.rate || 1;
+const clipLen = c => (c.src1 - c.src0) / rateOf(c);
 const clipEnd = c => c.pos + clipLen(c);
 function clipsOf(t) {
   if (!t.clips) t.clips = [{ id: newClipId(), pos: 0, src0: 0, src1: duration(), gain: 1, fin: 0, fout: 0 }];
@@ -27,7 +29,7 @@ function clipsEdited(t) {
   if (!cs) return false;
   if (cs.length !== 1) return true;
   const c = cs[0];
-  return !(Math.abs(c.pos) < 1e-6 && Math.abs(c.src0) < 1e-6 && Math.abs(c.src1 - duration()) < 1e-4 && c.gain === 1 && !c.fin && !c.fout);
+  return !(Math.abs(c.pos) < 1e-6 && Math.abs(c.src0) < 1e-6 && Math.abs(c.src1 - duration()) < 1e-4 && c.gain === 1 && !c.fin && !c.fout && rateOf(c) === 1); // a stretched clip is an edit
 }
 /** Gain multiplier (clip gain × fades) at timeline time T. */
 function clipFade(c, T) {
@@ -60,10 +62,10 @@ function effectiveClips(t) {
     const a = cs[i], b = cs[i + 1];
     if (Math.abs(clipEnd(a) - b.pos) > 0.002) continue; // not touching
     if (Math.abs(a.src1 - b.src0) < 0.0005 && a.gain === b.gain) continue; // continuous audio: nothing to blend
-    const half = Math.min(want, b.src0, duration() - a.src1, clipLen(a) / 2, clipLen(b) / 2);
+    const half = Math.min(want, b.src0 / rateOf(b), (duration() - a.src1) / rateOf(a), clipLen(a) / 2, clipLen(b) / 2);
     if (half < 0.001) continue;
-    a.src1 += half; a.fout = Math.max(a.fout, 2 * half);
-    b.pos -= half; b.src0 -= half; b.fin = Math.max(b.fin, 2 * half);
+    a.src1 += half * rateOf(a); a.fout = Math.max(a.fout, 2 * half);
+    b.pos -= half; b.src0 -= half * rateOf(b); b.fin = Math.max(b.fin, 2 * half);
     a.xout = b.xin = half;
   }
   return cs;
@@ -71,7 +73,7 @@ function effectiveClips(t) {
 /** What the engine needs to render a lane (empty = untouched; a zero-length clip = silent lane). */
 function clipsPayload(t) {
   if (!clipsEdited(t)) return [];
-  return t.clips.length ? effectiveClips(t).map(c => [c.pos, c.src0, c.src1, c.gain, c.fin, c.fout]) : [[0, 0, 0, 0, 0, 0]];
+  return t.clips.length ? effectiveClips(t).map(c => [c.pos, c.src0, c.src1, c.gain, c.fin, c.fout, rateOf(c)]) : [[0, 0, 0, 0, 0, 0]];
 }
 function setXfade(ms) { S.xfade = ms; clipsChanged(); status(ms ? `Crossfades ${ms} ms` : 'Crossfades off'); }
 function allClipPayloads(ids) {
@@ -87,11 +89,11 @@ function carve(t, a, b, keep = new Set()) {
     const e = clipEnd(c);
     if (keep.has(c.id) || e <= a || c.pos >= b) { out.push(c); continue; }
     if (c.pos < a) { // keep the part before a
-      out.push({ ...c, src1: c.src0 + (a - c.pos), fout: 0 });
+      out.push({ ...c, src1: c.src0 + (a - c.pos) * rateOf(c), fout: 0 });
     }
     if (e > b) { // keep the part after b
       const d = b - c.pos;
-      out.push({ ...c, id: c.pos < a ? newClipId() : c.id, pos: b, src0: c.src0 + d, fin: 0 });
+      out.push({ ...c, id: c.pos < a ? newClipId() : c.id, pos: b, src0: c.src0 + d * rateOf(c), fin: 0 });
     }
   }
   t.clips = out.filter(c => clipLen(c) >= CLIP_MIN || keep.has(c.id));
@@ -115,6 +117,9 @@ function snapTime(T, e, exclude) {
   consider(0); consider(duration());
   for (const t of S.tracks) for (const c of t.clips || []) if (!exclude?.has(c.id)) { consider(c.pos); consider(clipEnd(c)); }
   if (best != null) return best;
+  // with a beat grid, the grid is musical: beats, then half and quarter beats as you zoom in
+  const onBeat = typeof beatSnap === 'function' ? beatSnap(T, laneWidth() / (viewSpan() || 1)) : null;
+  if (onBeat != null) return onBeat;
   const g = gridStep();
   return Math.round(T / g) * g;
 }
@@ -136,7 +141,7 @@ function splitAt(tracks, at) {
   for (const t of tracks) {
     const c = clipAt(t, at);
     if (!c || at - c.pos < CLIP_MIN || clipEnd(c) - at < CLIP_MIN) continue;
-    const right = { ...c, id: newClipId(), pos: at, src0: c.src0 + (at - c.pos), fin: 0 };
+    const right = { ...c, id: newClipId(), pos: at, src0: c.src0 + (at - c.pos) * rateOf(c), fin: 0 };
     c.src1 = right.src0; c.fout = 0;
     c.fin = Math.min(c.fin, clipLen(c));
     t.clips.push(right);
@@ -159,7 +164,7 @@ function placeCopies(items) {
   for (const { t, clip } of items) {
     const end = Math.min(duration(), clip.pos + clipLen(clip));
     if (end - clip.pos < CLIP_MIN || clip.pos < 0) continue;
-    const c = { ...clip, id: newClipId(), src1: clip.src0 + (end - clip.pos) };
+    const c = { ...clip, id: newClipId(), src1: clip.src0 + (end - clip.pos) * rateOf(clip) };
     c.fout = Math.min(c.fout, clipLen(c));
     carve(t, c.pos, clipEnd(c));
     t.clips.push(c);
@@ -290,6 +295,11 @@ function drawClipOverlay(t, cv, start, span) {
       g.fillText(Number.isFinite(db) ? `${db >= 0 ? '+' : ''}${db.toFixed(1)} dB` : '−∞ dB', x1 - 7, 15);
       g.textAlign = 'left';
     }
+    if (rateOf(c) !== 1 && w > 44) { // a stretched clip says so: its speed
+      g.font = '600 10.5px ' + getComputedStyle(document.body).fontFamily;
+      g.fillStyle = 'rgba(233,241,251,.9)';
+      g.fillText(`↔ ${Math.round(rateOf(c) * 100)}%`, x0 + 7, H - 7);
+    }
   }
 }
 
@@ -375,14 +385,31 @@ window.addEventListener('mousemove', e => {
     for (const [id, oo] of d.orig) delta = clamp(delta, -oo.pos, duration() - (oo.pos + clipLen(oo)));
     for (const { c: cc } of d.group) cc.pos = d.orig.get(cc.id).pos + delta;
     showReadout(e, `${at(c.pos)}  (${delta >= 0 ? '+' : '−'}${secs(Math.abs(delta))})${fine ? '  · fine' : ''}`);
+  } else if ((d.part === 'left' || d.part === 'right') && e.shiftKey) {
+    // Shift: stretch (the speed changes, the pitch stays) instead of trimming; the far edge stays put
+    const srcLen = o.src1 - o.src0, end0 = o.pos + clipLen(o);
+    if (d.part === 'right') {
+      const E = clamp(snapTime(end0 + dT, e, new Set([c.id])), o.pos + Math.max(CLIP_MIN, srcLen / 4), Math.min(duration(), o.pos + srcLen * 4));
+      c.pos = o.pos; c.rate = srcLen / (E - o.pos);
+    } else {
+      const S0 = clamp(snapTime(o.pos + dT, e, new Set([c.id])), Math.max(0, end0 - srcLen * 4), end0 - Math.max(CLIP_MIN, srcLen / 4));
+      c.pos = S0; c.rate = srcLen / (end0 - S0);
+    }
+    if (Math.abs(c.rate - 1) < 0.004) c.rate = 1; // snap back to the original speed
+    c.src0 = o.src0; c.src1 = o.src1;
+    c.fin = Math.min(o.fin, clipLen(c)); c.fout = Math.min(o.fout, clipLen(c) - c.fin);
+    d.stretched = true;
+    showReadout(e, `Stretch ${(1 / c.rate).toFixed(2)}× length · ${secs(clipLen(c))}  (speed ${Math.round(c.rate * 100)}%)`);
   } else if (d.part === 'left') {
-    const S0 = clamp(snapTime(o.pos + dT, e, new Set([c.id])), o.pos - o.src0, o.pos + clipLen(o) - CLIP_MIN);
-    c.pos = S0; c.src0 = o.src0 + (S0 - o.pos);
+    const r0 = rateOf(o);
+    const S0 = clamp(snapTime(o.pos + dT, e, new Set([c.id])), o.pos - o.src0 / r0, o.pos + clipLen(o) - CLIP_MIN);
+    c.pos = S0; c.src0 = o.src0 + (S0 - o.pos) * r0;
     c.fin = Math.min(o.fin, clipLen(c)); c.fout = Math.min(o.fout, clipLen(c) - c.fin);
     showReadout(e, `Start ${at(c.pos)}${fine ? '  · fine' : ''}`);
   } else if (d.part === 'right') {
-    const E = clamp(snapTime(o.pos + clipLen(o) + dT, e, new Set([c.id])), o.pos + CLIP_MIN, o.pos + (duration() - o.src0));
-    c.src1 = o.src0 + (E - o.pos);
+    const r0 = rateOf(o);
+    const E = clamp(snapTime(o.pos + clipLen(o) + dT, e, new Set([c.id])), o.pos + CLIP_MIN, o.pos + (duration() - o.src0) / r0);
+    c.src1 = o.src0 + (E - o.pos) * r0;
     c.fout = Math.min(o.fout, clipLen(c)); c.fin = Math.min(o.fin, clipLen(c) - c.fout);
     showReadout(e, `End ${at(clipEnd(c))}${fine ? '  · fine' : ''}`);
   } else if (d.part === 'fin') {
@@ -398,6 +425,7 @@ window.addEventListener('mouseup', e => {
   const d = S.clipDrag;
   if (!d) return;
   S.clipDrag = null;
+  if (d.stretched && rateOf(d.c) !== 1) stretchedBuffer(d.t, d.c); // render the pitch-kept audio straight away
   hideReadout();
   d.cv.style.cursor = '';
   if (!d.moved) { // a click on a clip selects it and moves the playhead there
@@ -457,14 +485,35 @@ window.addEventListener('keydown', e => {
 
 // ───────────────────────── playback ─────────────────────────
 /** Schedule a lane's clips for timeline window [from, to) starting at context time `when`. */
+// Stretched clips: their pitch-kept audio, rendered by the engine (Signalsmith Stretch) and cached.
+const STRETCHED = new Map();
+const stretchKey = (t, c) => `${t.id}|${c.src0.toFixed(4)}|${c.src1.toFixed(4)}|${rateOf(c).toFixed(5)}`;
+function stretchedBuffer(t, c) {
+  const k = stretchKey(t, c), hit = STRETCHED.get(k);
+  if (hit instanceof AudioBuffer) return hit;
+  if (!hit) {
+    STRETCHED.set(k, 'pending');
+    invoke('clip_pcm', { id: t.id, src0: c.src0, src1: c.src1, rate: rateOf(c) }).then(raw => {
+      const f = new Float32Array(raw), n = f.length / 2;
+      if (!n) { STRETCHED.delete(k); return; }
+      const buf = audioContext().createBuffer(2, n, SR);
+      buf.copyToChannel(f.subarray(0, n), 0); buf.copyToChannel(f.subarray(n), 1);
+      STRETCHED.set(k, buf);
+      if (STRETCHED.size > 64) STRETCHED.delete(STRETCHED.keys().next().value); // keep the cache small
+      if (S.playing && S.mode === 'studio') restart(); // swap the stand-in for the real thing
+    }).catch(() => STRETCHED.delete(k));
+  }
+  return null;
+}
 function scheduleClips(t, when, from, to) {
   if (!t.buffer || !t.envNode) return;
   for (const c of effectiveClips(t)) {
     const a = Math.max(c.pos, from), b = Math.min(clipEnd(c), to);
     if (b - a <= 0.0005) continue;
     const src = S.ctx.createBufferSource(), g = S.ctx.createGain();
-    src.buffer = t.buffer;
-    const at = when + (a - from), p = g.gain, tt = T => at + (T - a);
+    const R = S.rate || 1, cr = rateOf(c), sb = cr !== 1 ? stretchedBuffer(t, c) : null;
+    src.buffer = sb || t.buffer; src.playbackRate.value = sb ? R : R * cr; // speed: song seconds pass R times per real second
+    const at = when + (a - from) / R, p = g.gain, tt = T => at + (T - a) / R;
     p.setValueAtTime(clipFade(c, a), at);
     const finEnd = c.pos + c.fin;
     if (c.fin > 0 && finEnd > a) p.linearRampToValueAtTime(clipFade(c, Math.min(finEnd, b)), tt(Math.min(finEnd, b)));
@@ -476,7 +525,9 @@ function scheduleClips(t, when, from, to) {
     }
     src.connect(g).connect(t.envNode);
     src.onended = () => { const i = S.nodes.indexOf(src); if (i >= 0) S.nodes.splice(i, 1); try { g.disconnect(); } catch { /* gone */ } };
-    src.start(Math.max(at, S.ctx.currentTime), Math.max(0, c.src0 + (a - c.pos) + Math.max(0, S.ctx.currentTime - at)), Math.max(0.0005, b - a - Math.max(0, S.ctx.currentTime - at)));
+    const late = Math.max(0, S.ctx.currentTime - at) * R; // offsets and durations are in buffer seconds
+    if (sb) src.start(Math.max(at, S.ctx.currentTime), Math.max(0, (a - c.pos) + late), Math.max(0.0005, b - a - late));
+    else src.start(Math.max(at, S.ctx.currentTime), Math.max(0, c.src0 + ((a - c.pos) + late) * cr), Math.max(0.0005, (b - a - late) * cr));
     S.nodes.push(src);
   }
 }
@@ -487,7 +538,7 @@ function loopSchedule() {
   if (b - a < 0.02) return;
   while (S.loopNext - S.ctx.currentTime < 1.5) {
     for (const t of S.tracks) if (t.envNode && t.buffer) scheduleClips(t, S.loopNext, a, b);
-    S.loopNext += b - a;
+    S.loopNext += (b - a) / (S.rate || 1);
   }
 }
 

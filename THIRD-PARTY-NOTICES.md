@@ -19,6 +19,15 @@ third-party components, which remain under their own licenses.
 | Signalsmith Stretch, Signalsmith Linear | `engine/vendor/signalsmith/` | MIT (see the license files in that folder) |
 | Bricolage Grotesque | `ui/fonts/` | SIL Open Font License 1.1 |
 
+## Bundled web library
+
+| Library | Source | License |
+|---|---|---|
+| Signalsmith Stretch (JS/WASM release 1.3.2, `ui/vendor/SignalsmithStretch.js`) | https://signalsmith-audio.co.uk/code/stretch/ | MIT, Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd. |
+
+| ogl 1.0.11 (`ui/vendor/ogl.min.js`, the pieces the Library carousel uses) | https://github.com/oframe/ogl | The Unlicense |
+| FlexCarousel (`ui/carousel.js`, ported to plain JavaScript) | https://reactbits.dev | MIT with Commons Clause (React Bits) |
+
 ## Bundled tools (Search song)
 
 | Tool | Source | License |

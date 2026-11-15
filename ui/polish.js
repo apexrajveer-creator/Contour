@@ -201,7 +201,7 @@
   const enter = el => {
     if (matchMedia('(prefers-reduced-motion: reduce)').matches || !el.isConnected) return;
     el._enter?.cancel();
-    el._enter = el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: 'cubic-bezier(.2,.9,.3,1)' });
+    el._enter = el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: 'cubic-bezier(.16,1,.3,1)' });
   };
   const panels = ['sing-setup', 'sing-stage', 'sing-results', 'tune', 'lyrics-editor'].map($p).filter(Boolean);
   const seen = new WeakMap(panels.map(el => [el, el.hidden]));
@@ -263,6 +263,7 @@
   document.addEventListener('mouseover', e => {
     const el = e.target.closest?.('[title], [data-tip]');
     if (!el || el === tipFor) return;
+    if (el.closest('footer.transport.compact .toggle')) { hideTip(); return; } // the button's own label expands instead
     if (el.hasAttribute('title')) adopt(el);
     hideTip();
     tipFor = el;

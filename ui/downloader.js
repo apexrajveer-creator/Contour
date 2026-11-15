@@ -16,11 +16,11 @@
   function setList(html) {
     swapping = swapping.then(async () => {
       const h0 = list.offsetHeight;
-      if (list.children.length && !calm()) await list.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 110, easing: 'ease-in' }).finished.catch(() => {});
+      if (list.children.length && !calm()) await list.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140, easing: 'cubic-bezier(.5,0,.75,0)' }).finished.catch(() => {});
       list.innerHTML = html;
       if (calm()) return;
       const h1 = list.offsetHeight;
-      if (Math.abs(h1 - h0) > 2) list.animate([{ height: `${h0}px` }, { height: `${h1}px` }], { duration: 300, easing: 'cubic-bezier(.16,1,.3,1)' });
+      if (Math.abs(h1 - h0) > 2) list.animate([{ height: `${h0}px` }, { height: `${h1}px` }], { duration: 340, easing: 'cubic-bezier(.16,1,.3,1)' });
     });
     return swapping;
   }
@@ -61,6 +61,8 @@
     if (!input.value.trim()) showRecent();
     requestAnimationFrame(() => { sheet.classList.add('open'); input.focus(); input.select(); });
   }
+  // other screens (the Library) can open the search with a query
+  window.ContourDownloader = { open(query) { if (query) input.value = query; open(); if (query) input.dispatchEvent(new Event('input')); } };
   function close() {
     if (downloading) return; // a running download keeps the panel; Cancel first
     clearTimeout(typeTimer);
@@ -73,7 +75,7 @@
     if (!text) return;
     const span = document.createElement('span'); span.textContent = text; note.append(span);
     for (const [label, fn] of actions) { const b = document.createElement('button'); b.type = 'button'; b.className = 'ghost tiny'; b.textContent = label; b.onclick = fn; note.append(b); }
-    if (!calm()) note.animate([{ opacity: 0, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }], { duration: 280, easing: 'cubic-bezier(.16,1,.3,1)' });
+    if (!calm()) note.animate([{ opacity: 0, transform: 'translateY(5px)' }, { opacity: 1, transform: 'none' }], { duration: 220, easing: 'cubic-bezier(.16,1,.3,1)' });
   }
   const outdated = e => /bot|sign in|403|unable to extract|update/i.test(String(e));
   function failed(e, retry) {

@@ -314,7 +314,7 @@ impl Whisper {
     }
 
     /// Transcribe one window (≤ 30 s): timed segments relative to its start, and the mean log-probability.
-    fn window(&mut self, x: &[f32], lang: u32, cancel: &dyn Fn() -> bool, encoded: Option<DynValue>) -> Result<(Vec<(f64, f64, String)>, f64)> {
+    fn window(&mut self, x: &[f32], lang: u32, cancel: &dyn Fn() -> bool, encoded: Option<DynValue>) -> Result<(Vec<(f64, f64, String, f64)>, f64)> {
         let h = match encoded { Some(h) => h, None => self.encode(x)? };
         let (mut logits, past) = self.step(&[self.sot, lang, self.transcribe], &h, None)?;
         let mut past = past.expect("prompt step returns the cache");
@@ -324,6 +324,7 @@ impl Whisper {
         let ts_max = ts0 + (secs / 0.02).ceil() as usize; // no timestamp past the window's end
         let mut toks: Vec<u32> = Vec::new();
         let mut logp = Vec::new();
+        let mut tok_logp: Vec<f64> = Vec::new(); // per emitted token, for each line's own confidence
         for _ in 0..max_tokens {
             if cancel() { anyhow::bail!(crate::Cancelled); }
             let lg: &mut Vec<f32> = &mut logits;
@@ -358,28 +359,31 @@ impl Whisper {
             logp.push(pb.max(1e-12).ln());
             if best == eot { break; }
             toks.push(best as u32);
+            tok_logp.push(pb.max(1e-12).ln());
             // stop runaway repetition: the same 4-token phrase three times in a row
             if toks.len() >= 12 {
                 let k = toks.len();
                 let a = &toks[k - 4..];
-                if &toks[k - 8..k - 4] == a && &toks[k - 12..k - 8] == a { toks.truncate(k - 8); break; }
+                if &toks[k - 8..k - 4] == a && &toks[k - 12..k - 8] == a { toks.truncate(k - 8); tok_logp.truncate(k - 8); break; }
             }
             logits = self.step(&[best as u32], &h, Some(&mut past))?.0;
         }
         let mut segs = Vec::new();
-        let mut cur: Option<(f64, Vec<u32>)> = None;
-        for t in toks {
+        let mut cur: Option<(f64, Vec<u32>, Vec<f64>)> = None;
+        let conf = |lp: &[f64]| if lp.is_empty() { 0.0 } else { lp.iter().sum::<f64>() / lp.len() as f64 };
+        for (t, lp) in toks.into_iter().zip(tok_logp) {
             if t as usize >= ts0 {
                 let ts = (t as usize - ts0) as f64 * 0.02;
                 match cur.take() {
-                    None => cur = Some((ts, Vec::new())),
-                    Some((s, text)) => segs.push((s, ts, self.tok.decode(&text).trim().to_string())),
+                    None => cur = Some((ts, Vec::new(), Vec::new())),
+                    Some((s, text, lps)) => segs.push((s, ts, self.tok.decode(&text).trim().to_string(), conf(&lps))),
                 }
-            } else if let Some((_, text)) = cur.as_mut() {
+            } else if let Some((_, text, lps)) = cur.as_mut() {
                 text.push(t);
+                lps.push(lp);
             }
         }
-        if let Some((s, text)) = cur { if !text.is_empty() { segs.push((s, secs, self.tok.decode(&text).trim().to_string())); } }
+        if let Some((s, text, lps)) = cur { if !text.is_empty() { segs.push((s, secs, self.tok.decode(&text).trim().to_string(), conf(&lps))); } }
         let mean = if logp.is_empty() { 0.0 } else { logp.iter().sum::<f64>() / logp.len() as f64 };
         Ok((segs, mean))
     }
@@ -439,6 +443,28 @@ fn singing_windows(x: &[f32]) -> Vec<(usize, usize)> {
         }
     }
     packed
+}
+
+/// Phrases Whisper is known to invent over music or silence (video-subtitle habits), in the scripts it
+/// most often uses for songs. A line made only of one of these, or containing a web address, is dropped.
+fn hallucination(text: &str) -> bool {
+    // ASCII punctuation becomes a space; other scripts are kept whole (Devanagari vowel signs are marks, not letters)
+    let t: String = text.to_lowercase().chars().map(|c| if c.is_ascii() { if c.is_ascii_alphanumeric() || c == '.' { c } else { ' ' } } else if matches!(c, '।' | '॥' | '…' | '–' | '—' | '“' | '”' | '‘' | '’' | '،' | '؟') { ' ' } else { c }).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    const CONTAINS: &[&str] = &["thanks for watching", "thank you for watching", "thanks for listening", "please subscribe", "like and subscribe", "subscribe to",
+        "subtitles by", "subtitled by", "captions by", "translated by", "transcribed by", "amara.org", "all rights reserved", "www.", ".com",
+        "सब्सक्राइब", "देखने के लिए धन्यवाद", "سبسکرائب", "دیکھنے کا شکریہ"];
+    const EXACT: &[&str] = &["you", "thank you", "thank you.", "thanks", "thank you so much", "bye", "bye bye", "music", "धन्यवाद", "شکریہ"];
+    CONTAINS.iter().any(|p| t.contains(p)) || EXACT.contains(&t.trim_end_matches('.'))
+}
+
+/// Whether there is singing under a line: at least a fifth of its 10 ms frames within about 24 dB of the
+/// song's typical singing level. Lines over silence are invented.
+fn sung(env: &[f32], typical: f32, s: f64, e: f64) -> bool {
+    let (a, b) = (((s * 100.0) as usize).min(env.len()), ((e * 100.0).ceil() as usize).min(env.len()));
+    if b <= a { return false; }
+    let loud = env[a..b].iter().filter(|v| **v > typical * 0.063).count();
+    loud * 5 >= b - a
 }
 
 /// Clean one decoded line: drop noise tags ("[Music]", "(laughs)", "♪") and empty text.
@@ -716,6 +742,7 @@ pub fn transcribe_streaming(vocals: &Stereo, models_dir: &Path, language: Option
     let x16 = crate::audio::resample(&[mono.clone(), mono], SR, WSR)?[0].clone();
     let wins = singing_windows(&x16);
     let (env, ons) = envelope(&x16);
+    let typical = { let mut v: Vec<f32> = env.iter().copied().filter(|x| *x > 1e-5).collect(); v.sort_by(|a, b| a.total_cmp(b)); v.get(v.len() * 9 / 10).copied().unwrap_or(0.0) }; // the song's singing level
     let melody = crate::analysis::melody(vocals); // note changes mark syllables in legato singing
     let mut slot = MODEL.lock().unwrap_or_else(|p| p.into_inner());
     if slot.as_ref().map(|(p, d, _)| p.as_path() != models_dir || *d != device).unwrap_or(true) {
@@ -745,12 +772,16 @@ pub fn transcribe_streaming(vocals: &Stereo, models_dir: &Path, language: Option
         let from = lines.len();
         let encoded = if reuse.as_ref().map(|(i, _)| *i == k).unwrap_or(false) { reuse.take().map(|(_, h)| h) } else { None };
         let (segs, mean) = w.window(&x16[a..b], lang, cancel, encoded)?;
-        if mean < -1.2 { continue; } // too unsure: more likely invented than heard
+        if mean < -1.6 { continue; } // the whole window is too unsure: more likely invented than heard
         let off = a as f64 / WSR as f64;
-        for (s, e, text) in segs {
+        for (s, e, text, confidence) in segs {
             if let Some(t) = clean(&text) {
                 let (s, e) = (off + s, off + e.max(s + 0.2));
+                if confidence < -1.35 || hallucination(&t) || !sung(&env, typical, s, e) { continue; } // unsure, a known invention, or over silence
                 if lines.last().map(|l: &Line| l.text == t && s - l.end < 1.0).unwrap_or(false) { continue; } // a duplicate echo
+                // a runaway loop: the same line a fourth time in a row (normal chorus repeats stay)
+                let n = lines.len();
+                if n >= 3 && lines[n - 3..].iter().all(|l| l.text.eq_ignore_ascii_case(&t)) { continue; }
                 lines.push(Line { start: s, end: e, words: words_estimate(s, e, &t), text: t });
             }
         }
@@ -862,5 +893,27 @@ mod tests {
         assert_eq!(clean("[Music]"), None);
         assert_eq!(clean("♪ Hold me tight ♪"), Some("Hold me tight".into()));
         assert_eq!(clean("Go on (go on), hold me"), Some("Go on , hold me".into()));
+    }
+}
+
+#[cfg(test)]
+mod lyric_filters {
+    use super::*;
+    #[test]
+    fn known_inventions_are_dropped() {
+        for t in ["Thanks for watching!", "Please subscribe to my channel", "Subtitles by the Amara.org community", "you", "Thank you.", "www.example.com", "सब्सक्राइब करें"] {
+            assert!(hallucination(t), "{t}");
+        }
+        for t in ["Thank you for loving me", "You are my sunshine", "Channa mereya mereya", "Music is my life", "Bye bye love, bye bye happiness"] {
+            assert!(!hallucination(t), "{t}");
+        }
+    }
+    #[test]
+    fn lines_over_silence_are_not_sung() {
+        let mut env = vec![0.0001f32; 1000];
+        for v in env.iter_mut().take(400).skip(200) { *v = 0.2; } // singing from 2 s to 4 s
+        assert!(sung(&env, 0.2, 2.0, 4.0));
+        assert!(!sung(&env, 0.2, 6.0, 8.0), "silence");
+        assert!(sung(&env, 0.2, 3.5, 5.5), "half sung is enough");
     }
 }

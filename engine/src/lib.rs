@@ -8,6 +8,7 @@ pub mod analysis;
 pub mod audio;
 pub mod demucs;
 pub mod mashup;
+pub mod mix;
 pub mod mdx;
 pub mod models;
 pub mod pipeline;

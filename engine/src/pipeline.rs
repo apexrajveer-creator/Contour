@@ -200,6 +200,8 @@ pub struct Engine {
     /// Batch sizes each model settled on for this GPU, kept across the per-model reloads.
     gpu_batch: HashMap<&'static str, usize>,
     cache: HashMap<&'static str, Loaded>,
+    /// This job has already counted against the graphics card (a job counts once at most).
+    struck: bool,
 }
 
 struct Tracker<'a> {
@@ -226,8 +228,30 @@ impl Tracker<'_> {
     }
 }
 
-/// Set once the graphics card has failed twice: later jobs this session go straight to the CPU.
-static GPU_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Jobs in a row that the graphics card could not finish. Contour prefers the GPU: one bad job
+/// (usually a transient driver reset, or another app holding the video memory) only moves *that*
+/// job to the CPU, and the next job starts on the GPU again. After [`GPU_STRIKE_LIMIT`] failed jobs
+/// in a row the card is left alone until Contour restarts. A job that finishes on the GPU clears
+/// the count.
+static GPU_STRIKES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const GPU_STRIKE_LIMIT: u32 = 2;
+
+/// True when the graphics card has failed too many jobs in a row to keep trying this session.
+pub fn gpu_benched() -> bool {
+    GPU_STRIKES.load(Ordering::SeqCst) >= GPU_STRIKE_LIMIT
+}
+
+/// Start loading the first model `req` needs, in the background, so the job starts without the
+/// load (seconds on a GPU). Safe to call often: it does nothing if that model is already warm,
+/// is not downloaded yet, or `device` is no longer trusted this session.
+pub fn prewarm(models_dir: &std::path::Path, req: &Request, device: Device) {
+    let Some(m) = req.recipe().vocal_models.first().and_then(|id| models::spec(id).ok()) else { return };
+    if !models::is_present(models_dir, m) {
+        return;
+    }
+    let device = if device != Device::Cpu && gpu_benched() { Device::Cpu } else { device };
+    runtime::prewarm(&models::path(models_dir, m), device, matches!(m.arch, Arch::Demucs { .. }));
+}
 
 fn first_line(e: &anyhow::Error) -> String {
     let s = format!("{e:#}");
@@ -255,12 +279,26 @@ fn demucs_cost(r: &Recipe) -> f64 {
 
 impl Engine {
     pub fn new(models_dir: PathBuf, device: Device) -> Self {
-        Engine { models_dir, requested: device, device, backend: String::new(), notes: Vec::new(), viz: None, stage: 0, view: None, gpu_batch: HashMap::new(), cache: HashMap::new() }
+        Engine { models_dir, requested: device, device, backend: String::new(), notes: Vec::new(), viz: None, stage: 0, view: None, gpu_batch: HashMap::new(), cache: HashMap::new(), struck: false }
     }
 
-    /// Release all loaded models (frees RAM / VRAM).
+    /// Release all loaded models (frees RAM / VRAM), including one loaded ahead of time.
     pub fn unload(&mut self) {
         self.cache.clear();
+        runtime::clear_warm();
+    }
+
+    /// Whether the first model `req` needs is already loaded in this engine (nothing to warm up).
+    pub fn is_ready_for(&self, req: &Request) -> bool {
+        req.recipe().vocal_models.first().and_then(|id| models::spec(id).ok()).is_some_and(|m| self.cache.contains_key(m.id))
+    }
+
+    /// Count this job against the graphics card (once per job).
+    fn strike(&mut self) {
+        if !self.struck {
+            self.struck = true;
+            GPU_STRIKES.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn load(&mut self, m: &'static ModelSpec) -> Result<&mut Loaded> {
@@ -270,7 +308,7 @@ impl Engine {
                 bail!("model {} is not downloaded", m.label);
             }
             let is_demucs = matches!(m.arch, Arch::Demucs { .. });
-            let on_gpu = !self.backend.is_empty() && !self.backend.starts_with("CPU");
+            let on_gpu = runtime::is_gpu_backend(&self.backend);
             if on_gpu {
                 // Video memory is the scarce resource (4 GB on many laptop GPUs): keep only the
                 // model in use resident. Reloading a model from the OS file cache takes well under a second.
@@ -279,21 +317,30 @@ impl Engine {
                 // CPU: keep the vocal models warm; hold at most one Demucs model (each needs ~1.3 GB).
                 self.cache.retain(|_, v| matches!(v, Loaded::Mdx(_)));
             }
-            if self.device != Device::Cpu && GPU_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
-                // the graphics card already failed this session: don't make every job fail on it again
+            if self.device != Device::Cpu && gpu_benched() {
+                // the graphics card failed several jobs in a row: don't make every job fail on it again
                 self.device = Device::Cpu;
-                self.note("The graphics card couldn't run Contour's models earlier, so it's using the CPU until you restart Contour.".into());
+                self.note("The graphics card couldn't finish the last few jobs, so Contour is using the CPU until you restart it.".into());
             }
-            let (session, backend) = if is_demucs { runtime::load_heavy(&path, self.device)? } else { runtime::load_session(&path, self.device, true)? };
-            for n in runtime::accelerator_notes() {
+            // A model loaded ahead of time (while the song was being imported) is used as is.
+            let (session, backend, notes) = match runtime::take_warm(&path, self.device, is_demucs) {
+                Some(warm) => warm,
+                None => {
+                    let (session, backend) = if is_demucs { runtime::load_heavy(&path, self.device)? } else { runtime::load_session(&path, self.device, true)? };
+                    (session, backend, runtime::accelerator_notes())
+                }
+            };
+            for n in notes {
                 if !self.notes.contains(&n) {
                     self.notes.push(n);
                 }
             }
             self.backend = backend;
+            let dsp = runtime::dsp_workers(&self.backend);
             let loaded = match m.arch {
                 Arch::Mdx { n_fft, dim_f, dim_t, .. } => {
                     let mut mdx = Mdx::new(session, n_fft, dim_f, dim_t, runtime::batch_for(&self.backend));
+                    mdx.set_dsp_workers(dsp);
                     let max = runtime::max_batch_for(&self.backend);
                     if max > 1 {
                         mdx.max_batch = Some(max);
@@ -305,7 +352,11 @@ impl Engine {
                 }
                 Arch::Demucs { sources } => Loaded::Demucs(Demucs::new(session, sources)),
                 // RoFormer exports take a fixed batch of one segment.
-                Arch::Roformer { n_fft, hop, dim_f, dim_t, input, output } => Loaded::Mdx(Mdx::with_io(session, n_fft, hop, dim_f, dim_t, 1, input, output)),
+                Arch::Roformer { n_fft, hop, dim_f, dim_t, input, output } => {
+                    let mut mdx = Mdx::with_io(session, n_fft, hop, dim_f, dim_t, 1, input, output);
+                    mdx.set_dsp_workers(dsp);
+                    Loaded::Mdx(mdx)
+                }
                 Arch::Whisper => bail!("{} is part of the lyrics model, not a separation model", m.label),
             };
             self.cache.insert(m.id, loaded);
@@ -390,7 +441,7 @@ impl Engine {
     /// GPU errors that a reset can fix: a Windows driver reset (TDR), a lost device, CUDA errors,
     /// or running out of video memory.
     fn gpu_recoverable(&self, e: &anyhow::Error, attempt: u32) -> bool {
-        attempt < 2 && self.device != Device::Cpu && !self.backend.starts_with("CPU") && !crate::is_cancelled(e) && runtime::is_device_lost(e)
+        attempt < 2 && self.device != Device::Cpu && runtime::is_gpu_backend(&self.backend) && !crate::is_cancelled(e) && runtime::is_device_lost(e)
     }
 
     /// A note for the person: once each, short and plain (the technical detail goes to the log).
@@ -399,16 +450,17 @@ impl Engine {
     }
 
     /// First failure: drop every GPU session, give the driver a moment to recover, retry on the GPU
-    /// with the smallest batch. Second failure: finish on the CPU, and remember it for the rest of the
-    /// session so later jobs (and the other stems of this one) don't fail on the GPU all over again.
+    /// with the smallest batch. Second failure: finish this job on the CPU (so its other stems don't
+    /// fail on the GPU all over again) and count a strike; the next job tries the GPU afresh.
     fn recover_gpu(&mut self, attempt: u32, e: &anyhow::Error) {
         eprintln!("GPU error on {} (attempt {attempt}): {e:#}", self.backend);
         self.cache.clear();
+        runtime::clear_warm();
         self.gpu_batch.clear();
         if attempt == 1 {
             std::thread::sleep(std::time::Duration::from_millis(1500));
         } else {
-            GPU_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.strike();
             self.note("The graphics card couldn't run this model, so Contour used the CPU.".into());
             self.device = Device::Cpu;
         }
@@ -430,9 +482,10 @@ impl Engine {
     }
 
     fn run_mdx_once(&mut self, m: &'static ModelSpec, input: &Stereo, r: &Recipe, tick: &mut dyn FnMut(f32) -> Result<()>) -> Result<Stereo> {
-        // MDX-Net models expect peak-normalised input; RoFormer is trained on raw levels.
+        // MDX-Net models expect peak-normalised input; RoFormer is trained on raw levels (so its
+        // input is used as it is, without a copy of the song).
         let p = if matches!(m.arch, Arch::Roformer { .. }) { 1.0 } else { crate::peak(input).max(1e-9) };
-        let norm = scale(input, 1.0 / p);
+        let norm: std::borrow::Cow<Stereo> = if p == 1.0 { std::borrow::Cow::Borrowed(input) } else { std::borrow::Cow::Owned(scale(input, 1.0 / p)) };
         let opt = MdxOptions { overlap: r.overlap, denoise: r.denoise, swap: r.swap };
         let sink = self.mdx_sink();
         let Loaded::Mdx(mdx) = self.load(m)? else { bail!("{} is not an MDX model", m.id) };
@@ -441,8 +494,15 @@ impl Engine {
             let b = mdx.batch;
             self.gpu_batch.insert(m.id, b);
         }
-        let out = out?;
-        Ok(scale(&out, p))
+        let mut out = out?;
+        if p != 1.0 {
+            for ch in out.iter_mut() {
+                for x in ch.iter_mut() {
+                    *x *= p;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Run a Demucs model with the official mean/std normalisation; returns all its sources.
@@ -462,10 +522,11 @@ impl Engine {
     }
 
     fn run_demucs_once(&mut self, m: &'static ModelSpec, input: &Stereo, r: &Recipe, tick: &mut dyn FnMut(f32) -> Result<()>) -> Result<Vec<(String, Stereo)>> {
+        // Mean and standard deviation of the mono mix, in two streaming passes (no mono copy of the song).
         let n = input[0].len().max(1) as f64;
-        let mono: Vec<f64> = (0..input[0].len()).map(|i| (input[0][i] as f64 + input[1][i] as f64) * 0.5).collect();
-        let mean = mono.iter().sum::<f64>() / n;
-        let std = (mono.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt().max(1e-8);
+        let mono = || input[0].iter().zip(&input[1]).map(|(l, r)| (*l as f64 + *r as f64) * 0.5);
+        let mean = mono().sum::<f64>() / n;
+        let std = (mono().map(|x| (x - mean).powi(2)).sum::<f64>() / n).sqrt().max(1e-8);
         let norm: Stereo = [0, 1].map(|c| input[c].iter().map(|x| ((*x as f64 - mean) / std) as f32).collect());
         let opt = DemucsOptions { overlap: r.demucs_overlap, swap: r.demucs_swap };
         let sources: Vec<String> = match m.arch { Arch::Demucs { sources } => sources.iter().map(|s| s.to_string()).collect(), _ => vec![] };
@@ -536,25 +597,60 @@ impl Engine {
     ///
     /// If the GPU fails part-way (a Windows driver reset, a CUDA error, running out of video memory),
     /// the job restarts on the CPU and the engine stays on the CPU for the rest of the session.
-    pub fn separate(&mut self, mix: &Stereo, req: &Request, report: &(dyn Fn(Progress) + Sync), cancel: &AtomicBool) -> Result<Vec<Stem>> {
-        // Each job gives the requested processor a fresh chance: most GPU resets are transient.
+    /// Only the lead vocal from a vocal stem: Karaoke 2 takes out the backing vocals and harmonies.
+    /// Sing computes its target melody from this, so harmonies don't become stray notes.
+    pub fn lead_vocal(&mut self, vocals: &Stereo, cancel: &AtomicBool) -> Result<Stereo> {
+        let req = Request { quality: Quality::Fast, lead_backing: true, ..Request::default() };
+        self.ensure_models(&req, &|_| {}, cancel)?;
+        self.struck = false;
         if self.device != self.requested {
             self.device = self.requested;
             self.cache.clear();
         }
-        match self.separate_on_device(mix, req, report, cancel) {
-            Err(e) if self.device != Device::Cpu && !crate::is_cancelled(&e) && !self.backend.starts_with("CPU") && runtime::is_device_lost(&e) => {
+        let kara = models::spec("kara_2")?;
+        let comp = match kara.arch { Arch::Mdx { compensate, .. } => compensate, _ => 1.0 };
+        let r = req.recipe();
+        let mut tick = |_: f32| -> Result<()> {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) { anyhow::bail!(crate::Cancelled) }
+            Ok(())
+        };
+        let backing = match self.run_mdx(kara, vocals, &r, &mut tick) {
+            Err(e) if self.device != Device::Cpu && !crate::is_cancelled(&e) && runtime::is_device_lost(&e) => {
+                self.cache.clear();
+                self.device = Device::Cpu;
+                self.run_mdx(kara, vocals, &r, &mut tick)?
+            }
+            other => other?,
+        };
+        Ok(sub(vocals, &scale(&backing, comp)))
+    }
+
+    pub fn separate(&mut self, mix: &Stereo, req: &Request, report: &(dyn Fn(Progress) + Sync), cancel: &AtomicBool) -> Result<Vec<Stem>> {
+        // Each job gives the requested processor a fresh chance: most GPU resets are transient.
+        self.struck = false;
+        if self.device != self.requested {
+            self.device = self.requested;
+            self.cache.clear();
+        }
+        let result = match self.separate_on_device(mix, req, report, cancel) {
+            Err(e) if self.device != Device::Cpu && !crate::is_cancelled(&e) && runtime::is_gpu_backend(&self.backend) && runtime::is_device_lost(&e) => {
                 let gpu = self.backend.clone();
                 eprintln!("{gpu} stopped responding: {}", first_line(&e));
-                GPU_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.strike();
                 self.note("The graphics card stopped responding, so Contour finished on the CPU.".into());
                 report(Progress { fraction: 0.0, stage: format!("{gpu} stopped responding — continuing on CPU"), detail: String::new() });
                 self.cache.clear();
+                runtime::clear_warm();
                 self.device = Device::Cpu;
                 self.separate_on_device(mix, req, report, cancel)
             }
             other => other,
+        };
+        // A whole job on the graphics card: whatever went wrong before is behind us.
+        if result.is_ok() && !self.struck && self.device != Device::Cpu && runtime::is_gpu_backend(&self.backend) {
+            GPU_STRIKES.store(0, Ordering::SeqCst);
         }
+        result
     }
 
     fn separate_on_device(&mut self, mix: &Stereo, req: &Request, report: &(dyn Fn(Progress) + Sync), cancel: &AtomicBool) -> Result<Vec<Stem>> {
@@ -610,7 +706,6 @@ impl Engine {
         }
 
         // 2 · Lead / backing vocals.
-        let mut vocal_leaf = vocals.clone();
         let split_lead = req.lead_backing;
         let mut lead_backing: Option<(Stereo, Stereo)> = None;
         if split_lead {
@@ -620,7 +715,6 @@ impl Engine {
             let backing = t.step("Lead / backing · Karaoke 2", mdx_cost(&r), |tick| self.run_mdx(kara, &vocals, &r, tick))?;
             let backing = scale(&backing, comp);
             let lead = sub(&vocals, &backing);
-            vocal_leaf = lead.clone();
             lead_backing = Some((lead, backing));
         }
 
@@ -631,8 +725,10 @@ impl Engine {
             let tgt = if split_lead { "lead" } else { "vocals" };
             let (dry_id, wet_id) = (format!("{tgt}_dry"), format!("{tgt}_reverb"));
             self.set_view(tgt, &[("primary", &dry_id), ("residual", &wet_id)]);
-            let dry = t.step("De-reverb · Reverb HQ", mdx_cost(&r), |tick| self.run_mdx(m, &vocal_leaf, &r, tick))?;
-            let wet = sub(&vocal_leaf, &dry);
+            // The finest vocal so far: the lead if it was split out, otherwise all the vocals.
+            let vocal_leaf: &Stereo = lead_backing.as_ref().map(|(lead, _)| lead).unwrap_or(&vocals);
+            let dry = t.step("De-reverb · Reverb HQ", mdx_cost(&r), |tick| self.run_mdx(m, vocal_leaf, &r, tick))?;
+            let wet = sub(vocal_leaf, &dry);
             reverb = Some((dry, wet));
         }
 
@@ -678,9 +774,14 @@ impl Engine {
         }
         let has_parts = !parts.is_empty();
         if has_parts {
-            let mut other = instrumental.clone();
-            for (_, p) in &parts {
-                other = sub(&other, p);
+            // "Other" is what the named instruments leave behind, so the parts sum back exactly.
+            let mut other = sub(&instrumental, &parts[0].1);
+            for (_, p) in parts.iter().skip(1) {
+                for c in 0..2 {
+                    for (o, x) in other[c].iter_mut().zip(&p[c]) {
+                        *o -= x;
+                    }
+                }
             }
             parts.push(("other".into(), other));
         }

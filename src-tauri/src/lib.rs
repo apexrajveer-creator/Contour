@@ -1,5 +1,6 @@
 //! Contour desktop app: Tauri commands wrapping the separation engine.
 
+mod diag;
 mod downloader; // Search song: YouTube search and download (see downloader.rs)
 use contour_engine::{
     audio::{self, Format},
@@ -51,6 +52,8 @@ struct Inner {
     song_beats: Option<(usize, Arc<Vec<f64>>)>,
     /// Stems as they were before a Sing key change (every change starts from these; key 0 restores them).
     key_originals: std::collections::HashMap<String, Arc<Stereo>>,
+    /// The latest DJ mix of the two Mashup songs.
+    mix_out: Option<Arc<Stereo>>,
 }
 
 /// Pitch of a stem, computed once per distinct audio (re-tuning with new settings reuses it).
@@ -72,6 +75,10 @@ struct AppState {
     cancel: Arc<AtomicBool>,
     busy: AtomicBool,
     models_dir: PathBuf,
+    /// Song B's stretched stems from the last DJ mix: changing style, length or position re-renders without stretching again.
+    mix_cache: Arc<Mutex<contour_engine::mix::StretchCache>>,
+    /// The warped vocal and music of the last mashup render: level and nudge changes skip the stretcher.
+    warp_cache: Arc<Mutex<contour_engine::mashup::WarpCache>>,
 }
 
 // ───────────────────────────── time estimates ─────────────────────────────
@@ -194,6 +201,32 @@ async fn pick_folder(app: AppHandle, start: Option<String>) -> Option<String> {
         .map(|p| p.display().to_string())
 }
 
+fn reveal_log(app: &AppHandle) -> CmdResult<()> {
+    let p = diag::path().ok_or("The log isn't available.")?;
+    app.opener().reveal_item_in_dir(p).map_err(err)
+}
+
+/// The interface reports errors here (uncaught exceptions, failed engine calls).
+#[tauri::command]
+fn log_event(level: String, message: String) {
+    diag::line(if matches!(level.as_str(), "error" | "warn" | "info") { &level } else { "info" }, &message);
+}
+
+/// One report for bug reports: version, system, processor choice and the recent log.
+#[tauri::command]
+fn diagnostics(app: AppHandle) -> String {
+    let models = app.path().app_data_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    format!(
+        "Contour {}\nSystem: {} {} ({} threads)\nData folder: {}\nLog: {}\n\n── Recent log ──\n{}",
+        env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), models,
+        diag::path().map(|p| p.display().to_string()).unwrap_or_default(), diag::tail(150)
+    )
+}
+
+#[tauri::command]
+fn show_log(app: AppHandle) -> CmdResult<()> { reveal_log(&app) }
+
 #[tauri::command]
 fn reveal(app: AppHandle, path: String) -> CmdResult<()> {
     app.opener().reveal_item_in_dir(path).map_err(err)
@@ -252,6 +285,8 @@ fn clear_audio(state: State<'_, AppState>) -> CmdResult<()> {
     inner.stems.clear();
     inner.mashup = Mashup::default();
     inner.last_request = None;
+    state.mix_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    state.warp_cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
     Ok(())
 }
 
@@ -688,7 +723,7 @@ fn mashup_swap(state: State<'_, AppState>) -> CmdResult<(Option<SlotInfo>, Optio
     Ok((m.a.as_ref().map(slot_info), m.b.as_ref().map(slot_info)))
 }
 
-fn render_mashup(inner: &mut Inner, settings: &MashupSettings) -> Result<MashupResult, String> {
+fn render_mashup(inner: &mut Inner, settings: &MashupSettings, cache: &mut mashup::WarpCache) -> Result<MashupResult, String> {
     let (a, b) = match (&inner.mashup.a, &inner.mashup.b) {
         (Some(a), Some(b)) => (a, b),
         _ => return Err("Add a song for the vocals and a song for the music.".into()),
@@ -712,7 +747,7 @@ fn render_mashup(inner: &mut Inner, settings: &MashupSettings) -> Result<MashupR
     };
     let music_a = sum(&sa.music);
     let music_b_rms = sum(&sb.music).map(|m| mashup::rms_active(&m)).unwrap_or(0.0);
-    let (vocal, music_a_fit, plan) = mashup::render_with_music(&sa.vocals, music_a.as_ref(), music_b_rms, &sa.analysis, &sb.analysis, len, settings);
+    let (vocal, music_a_fit, plan) = mashup::render_cached(&sa.vocals, music_a.as_ref(), music_b_rms, &sa.analysis, &sb.analysis, len, settings, cache);
     let short = |n: &str| n.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| n.to_string());
     let (an, bn) = (short(&a.name), short(&b.name));
     let mut stems: Vec<(String, String, &'static str, Arc<Stereo>)> = vec![("vocals".into(), format!("Vocals · {an}"), "vocal", Arc::new(vocal))];
@@ -825,7 +860,7 @@ async fn mashup_build(app: AppHandle, state: State<'_, AppState>, quality: Quali
     let _ = app.emit("progress", Progress { fraction: 0.98, stage: "Matching vocals to the music".into(), detail: String::new() });
     let previous_source = inner.source.clone();
     let previous_stems = inner.stems.clone();
-    let result = render_mashup(&mut inner, &settings);
+    let result = render_mashup(&mut inner, &settings, &mut state.warp_cache.lock().unwrap_or_else(|p| p.into_inner()));
     if state.cancel.load(Ordering::SeqCst) {
         inner.source = previous_source;
         inner.stems = previous_stems;
@@ -840,7 +875,7 @@ async fn mashup_render(state: State<'_, AppState>, settings: MashupSettings) -> 
     // An async command runs off the main thread, so re-rendering (stretching one vocal, a few
     // seconds for a full song) never freezes the interface.
     let mut guard = state.inner.lock().unwrap();
-    render_mashup(&mut guard, &settings)
+    render_mashup(&mut guard, &settings, &mut state.warp_cache.lock().unwrap_or_else(|p| p.into_inner()))
 }
 
 
@@ -876,7 +911,105 @@ async fn vocal_melody(state: State<'_, AppState>) -> CmdResult<Melody> {
     .map_err(err)
 }
 
-/// Store a recorded take as the "Your take" stem. The body is raw little-endian f32 mono at 44.1 kHz;
+/// The lead singer's melody only (backing vocals and harmonies removed by Karaoke 2), computed in the
+/// background after Sing is ready, so harmonies don't become stray target notes.
+#[tauri::command]
+async fn lead_melody(state: State<'_, AppState>, device: Option<Device>) -> CmdResult<Melody> {
+    let (vocals, engine) = {
+        let mut inner = state.inner.lock().unwrap();
+        let v = inner.stems.iter().find(|s| s.id == "vocals").map(|s| s.audio.clone());
+        let device = device.unwrap_or_default();
+        let engine = match inner.engine.take() {
+            Some(e) if e.requested == device => e,
+            Some(e) => { inner.engine = Some(e); Engine::new(state.models_dir.clone(), device) }
+            None => Engine::new(state.models_dir.clone(), device),
+        };
+        (v, engine)
+    };
+    let Some(vocals) = vocals else {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.engine.is_none() { inner.engine = Some(engine); }
+        return Err("Separate the vocals first.".into());
+    };
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (engine, res) = tauri::async_runtime::spawn_blocking(move || {
+        let mut engine = engine;
+        let res = engine.lead_vocal(&vocals, &cancel).map(|lead| contour_engine::analysis::melody(&lead));
+        (engine, res)
+    })
+    .await
+    .map_err(err)?;
+    let mut inner = state.inner.lock().unwrap();
+    if inner.engine.is_none() { inner.engine = Some(engine); }
+    let hz = res.map_err(friendly)?;
+    Ok(Melody { hz, fps: contour_engine::analysis::MELODY_FPS, key: String::new() })
+}
+
+/// A DJ mix's transition, for the Mix screen: the plan, fade curves, waveforms and both songs' cards.
+#[derive(Serialize)]
+struct MixInfo {
+    #[serde(flatten)]
+    r: contour_engine::mix::Rendered,
+    a: MixSong,
+    b: MixSong,
+}
+#[derive(Serialize)]
+struct MixSong { name: String, path: String, duration: f64, bpm: f64, camelot: String }
+
+/// Mix the two Mashup songs like a DJ: the best transition, tempo and key matched, performed with the
+/// stems. `bars` and `a_out` (seconds in song A) override the automatic choice.
+#[tauri::command]
+async fn mix_build(state: State<'_, AppState>, style: contour_engine::mix::Style, bars: Option<usize>, a_out: Option<f64>) -> CmdResult<MixInfo> {
+    let (a, b) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.mashup.a.clone(), inner.mashup.b.clone())
+    };
+    let (Some(a), Some(b)) = (a, b) else { return Err("Choose two songs first.".into()) };
+    let (Some(sa), Some(sb)) = (a.sep.clone(), b.sep.clone()) else { return Err("Separate both songs first.".into()) };
+    let cache = state.mix_cache.clone();
+    let (info, audio) = tauri::async_runtime::spawn_blocking(move || {
+        let stems = |s: &SlotSeparation| s.music.iter().map(|(id, _, au)| (id.clone(), au.clone())).collect::<Vec<_>>();
+        let (ma, mb) = (stems(&sa), stems(&sb));
+        let song_a = contour_engine::mix::Song { mix: &a.mix, vocals: &sa.vocals, stems: ma.iter().map(|(n, x)| (n.clone(), x.as_ref())).collect(), an: &sa.analysis };
+        let song_b = contour_engine::mix::Song { mix: &b.mix, vocals: &sb.vocals, stems: mb.iter().map(|(n, x)| (n.clone(), x.as_ref())).collect(), an: &sb.analysis };
+        let plan = contour_engine::mix::plan(&song_a, &song_b, style, bars, a_out);
+        let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+        let mut r = contour_engine::mix::render_cached(&song_a, &song_b, &plan, &mut cache);
+        let audio = std::mem::take(&mut r.audio); // not serialised: hand it to the player without a copy
+        let card = |sl: &Slot, an: &contour_engine::analysis::SongAnalysis| MixSong { name: sl.name.clone(), path: sl.path.display().to_string(), duration: sl.mix[0].len() as f64 / SR as f64, bpm: an.bpm, camelot: contour_engine::mix::camelot(an.key, an.minor) };
+        (MixInfo { a: card(&a, &sa.analysis), b: card(&b, &sb.analysis), r }, audio)
+    })
+    .await
+    .map_err(err)?;
+    state.inner.lock().unwrap().mix_out = Some(Arc::new(audio));
+    Ok(info)
+}
+
+/// The latest mix as f32 (left then right), for the preview.
+#[tauri::command]
+async fn mix_pcm(state: State<'_, AppState>) -> CmdResult<Response> {
+    let audio = state.inner.lock().unwrap().mix_out.clone().ok_or("Make a mix first.")?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let mut b = Vec::with_capacity(audio[0].len() * 8);
+        for ch in audio.iter() { for x in ch { b.extend_from_slice(&x.to_le_bytes()); } }
+        b
+    }).await.map_err(err)?;
+    Ok(Response::new(bytes))
+}
+
+/// Save the latest mix.
+#[tauri::command]
+async fn mix_export(state: State<'_, AppState>, path: String, format: String) -> CmdResult<String> {
+    let audio = state.inner.lock().unwrap().mix_out.clone().ok_or("Make a mix first.")?;
+    let fmt = audio::Format::parse(&format).ok_or("Unknown format")?;
+    let mut out = std::path::PathBuf::from(&path);
+    out.set_extension(fmt.extension());
+    let target = out.clone();
+    tauri::async_runtime::spawn_blocking(move || audio::write(&target, &audio, SR, fmt)).await.map_err(err)?.map_err(friendly)?;
+    Ok(out.display().to_string())
+}
+
+/// Store a recorded take as the \"Your take\" stem. The body is raw little-endian f32 mono at 44.1 kHz;
 /// the `x-offset` header gives where it starts on the song's timeline, in samples.
 #[tauri::command]
 fn add_take(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> CmdResult<StemInfo> {
@@ -1119,6 +1252,30 @@ fn restore_stem(state: State<'_, AppState>, id: String) -> CmdResult<StemInfo> {
 
 /// A recording made in Studio: mono float samples (raw body) at `x-rate`, placed at song sample
 /// `x-offset`. Becomes a new lane, "Recording N".
+/// The song's tempo map and key, for Studio's bar grid, metronome and tempo-synced effects.
+#[derive(Serialize)]
+struct SongGrid {
+    bpm: f64,
+    /// Beat and bar-line times in seconds, as tracked in the audio (they follow the band's real timing).
+    beats: Vec<f64>,
+    downbeats: Vec<f64>,
+    /// Tonic as a pitch class (0 = C) and mode.
+    key: u8,
+    minor: bool,
+}
+
+#[tauri::command]
+async fn song_grid(state: State<'_, AppState>) -> CmdResult<SongGrid> {
+    let mix = state.inner.lock().unwrap().source.as_ref().map(|s| s.mix.clone()).ok_or("Import a song first.")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (bpm, beats, downbeats) = analysis::rhythm(&mix, None);
+        let (key, minor, _) = analysis::detect_key(&mix);
+        SongGrid { bpm, beats, downbeats, key, minor }
+    })
+    .await
+    .map_err(err)
+}
+
 #[tauri::command]
 fn add_recording(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> CmdResult<StemInfo> {
     let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("expected raw audio".into()) };
@@ -1235,13 +1392,85 @@ async fn sync_stem(state: State<'_, AppState>, id: String) -> CmdResult<SyncResu
 }
 
 
+/// The Library: songs in Contour's download folder (Search song), newest first.
+#[tauri::command]
+fn library_files(app: AppHandle) -> Vec<(String, String, u64)> {
+    let Ok(dir) = app.path().app_cache_dir().map(|d| d.join("downloads")) else { return vec![] };
+    let mut out: Vec<(String, String, u64)> = std::fs::read_dir(&dir).map(|rd| rd.flatten().filter_map(|e| {
+        let p = e.path();
+        let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+        if !["flac", "mp3", "wav", "m4a", "ogg", "opus", "aac"].contains(&ext.as_str()) { return None; }
+        let n = p.file_name()?.to_string_lossy().into_owned();
+        if n.contains(".temp.") || n.contains(".part") { return None; }
+        let modified = e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+        Some((p.display().to_string(), n, modified))
+    }).collect()).unwrap_or_default();
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out
+}
+
+/// Import a folder (an album): every audio file in it and its subfolders (Disc 1, Disc 2…), up to three
+/// levels deep and 2,000 files, sorted by path so tracks stay in album order.
+#[tauri::command]
+async fn scan_folder(path: String) -> CmdResult<Vec<(String, String)>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        const AUDIO: &[&str] = &["flac", "mp3", "wav", "m4a", "ogg", "opus", "aac", "aif", "aiff", "wma"];
+        let mut out = Vec::new();
+        let mut stack = vec![(std::path::PathBuf::from(&path), 0u8)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_dir() {
+                    if depth < 3 && !e.file_name().to_string_lossy().starts_with('.') { stack.push((p, depth + 1)); }
+                } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| AUDIO.contains(&x.to_ascii_lowercase().as_str())) {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if !n.starts_with('.') && !n.contains(".part") { out.push((p.display().to_string(), n)); }
+                }
+                if out.len() >= 2000 { break; }
+            }
+        }
+        out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        out
+    })
+    .await
+    .map_err(err)
+}
+
+/// Which of these files still exist (the Library quietly drops songs that moved or were deleted).
+#[tauri::command]
+fn paths_exist(paths: Vec<String>) -> Vec<bool> { paths.iter().map(|p| std::path::Path::new(p).is_file()).collect() }
+
+/// Cover art saved next to a song: the same name as .jpg/.png/.webp (what Search song writes), or the
+/// folder's cover/folder/front image (the usual music-library convention).
+fn sidecar_cover(p: &std::path::Path) -> Option<Vec<u8>> {
+    let read = |q: std::path::PathBuf| std::fs::read(q).ok().filter(|b| b.len() > 512);
+    for ext in ["jpg", "jpeg", "png", "webp"] {
+        if let Some(b) = read(p.with_extension(ext)) { return Some(b); }
+    }
+    let dir = p.parent()?;
+    let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
+    for want in ["cover", "folder", "front"] {
+        for e in &entries {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n.starts_with(want) && [".jpg", ".jpeg", ".png", ".webp"].iter().any(|x| n.ends_with(x)) {
+                if let Some(b) = read(e.path()) { return Some(b); }
+            }
+        }
+    }
+    None
+}
+
 /// The song's embedded cover art as raw image bytes (empty when it has none), for the album colours.
 #[tauri::command]
 async fn cover_art(path: String) -> CmdResult<tauri::ipc::Response> {
     let bytes = tauri::async_runtime::spawn_blocking(move || {
         let p = std::path::Path::new(&path);
-        // embedded cover art first; for a video without one, a frame of the video (private build: ffmpeg)
-        audio::cover_art(p).map(|(_, d)| d).filter(|d| !d.is_empty()).unwrap_or_else(|| downloader::video_frame(p))
+        // embedded art first, then art saved beside the song, then (for a video) a frame of the video
+        audio::cover_art(p).map(|(_, d)| d).filter(|d| !d.is_empty())
+            .or_else(|| sidecar_cover(p))
+            .unwrap_or_else(|| downloader::video_frame(p))
     })
         .await
         .map_err(err)?;
@@ -1340,9 +1569,9 @@ async fn separate(app: AppHandle, state: State<'_, AppState>, request: Request, 
         let report = move |p: Progress| {
             let _ = emitter.emit("progress", p);
         };
-        let input: Stereo = match range {
-            Some((s, e)) => [mix[0][s..e].to_vec(), mix[1][s..e].to_vec()],
-            None => (*mix).clone(),
+        let input: std::borrow::Cow<Stereo> = match range {
+            Some((s, e)) => std::borrow::Cow::Owned([mix[0][s..e].to_vec(), mix[1][s..e].to_vec()]),
+            None => std::borrow::Cow::Borrowed(&*mix), // the whole song: used in place, not copied
         };
         let audio_secs = input[0].len() as f64 / SR as f64;
         let mut compute = 0.0;
@@ -1400,6 +1629,18 @@ async fn separate(app: AppHandle, state: State<'_, AppState>, request: Request, 
     Ok(SeparationResult { stems: infos, backend, seconds: started.elapsed().as_secs_f64(), notes })
 }
 
+/// Load the first model a job will need, in the background, as soon as a song is imported: on a GPU
+/// that takes seconds, and this way Separate starts with it already done. Never blocks, never fails.
+#[tauri::command]
+fn prewarm(state: State<'_, AppState>, request: Request, device: Device) {
+    if state.busy.load(Ordering::SeqCst) { return; }
+    if let Ok(inner) = state.inner.lock() {
+        // already loaded in the engine from an earlier job: nothing to do
+        if inner.engine.as_ref().is_some_and(|e| e.requested == device && e.is_ready_for(&request)) { return; }
+    }
+    contour_engine::pipeline::prewarm(&state.models_dir, &request, device);
+}
+
 #[tauri::command]
 fn cancel(state: State<'_, AppState>) {
     state.cancel.store(true, Ordering::SeqCst);
@@ -1438,6 +1679,8 @@ async fn export(
     labels: Option<std::collections::HashMap<String, String>>,
     fx: Option<std::collections::HashMap<String, contour_engine::fx::FxParams>>,
     auto: Option<std::collections::HashMap<String, std::collections::HashMap<String, Vec<[f64; 2]>>>>,
+    speed: Option<f64>,
+    semitones: Option<f32>,
 ) -> CmdResult<Vec<String>> {
     let _guard = claim(&state)?;
     let (jobs, source_rate, base) = {
@@ -1493,7 +1736,7 @@ async fn export(
                     let wet = contour_engine::fx::reverb(&into);
                     for c in 0..2 { for (m, w) in full[c].iter_mut().zip(&wet[c]) { *m += w; } }
                 }
-                slice(&full, start, end)
+                contour_engine::stretch::speed_key(&slice(&full, start, end), speed.unwrap_or(1.0), semitones.unwrap_or(0.0))
             };
             let mut out = audio::resample(&shaped, SR, rate)?;
             if protect {
@@ -1520,26 +1763,64 @@ type Envelope = Vec<[f64; 2]>;
 
 /// A Studio clip: `[timeline start, source start, source end, gain, fade in, fade out]`, in seconds
 /// (gain linear). A track's clips point into its original audio, so edits are non-destructive.
-type Clip = [f64; 6];
+/// [pos, src0, src1, gain, fade in, fade out, rate?]: rate (source seconds per timeline second) is
+/// optional and defaults to 1; a stretched clip keeps its pitch (Signalsmith Stretch).
+type Clip = Vec<f64>;
 
 /// Render a track's clips onto a timeline as long as the song: each clip copies its source range to
 /// its timeline position with its gain and linear fades. Overlapping clips add up — that is how
 /// crossfades work: where two clips meet, one fades out while the other fades in over the overlap.
+/// A clip's source range, time-stretched to its timeline length with the pitch kept. The preview
+/// (`clip_pcm`) and the export (`apply_clips`) both use this, so they match exactly.
+fn stretch_segment(audio: &Stereo, s0: f64, s1: f64, rate: f64) -> Stereo {
+    let (sr, n) = (SR as f64, audio[0].len());
+    let a = ((s0 * sr).round().max(0.0) as usize).min(n);
+    let b = ((s1 * sr).round().max(0.0) as usize).min(n).max(a);
+    let out = (((b - a) as f64) / rate.clamp(0.25, 4.0)).round() as usize;
+    if b == a || out == 0 { return [vec![], vec![]]; }
+    let seg: Stereo = [audio[0][a..b].to_vec(), audio[1][a..b].to_vec()];
+    contour_engine::stretch::warp_with(&seg, &[(0, 0), (b - a, out)], 0.0, false)
+}
+
+/// A stretched clip's audio for the live preview: f32, left then right.
+#[tauri::command]
+async fn clip_pcm(state: State<'_, AppState>, id: String, src0: f64, src1: f64, rate: f64) -> CmdResult<Response> {
+    let audio = {
+        let inner = state.inner.lock().unwrap();
+        if id == "original" { inner.source.as_ref().map(|s| s.mix.clone()) } else { inner.stems.iter().find(|s| s.id == id).map(|s| s.audio.clone()) }
+    }
+    .ok_or_else(|| format!("no audio for '{id}'"))?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let st = stretch_segment(&audio, src0, src1, rate);
+        let mut bytes = Vec::with_capacity(st[0].len() * 8);
+        for ch in st.iter() { for x in ch { bytes.extend_from_slice(&x.to_le_bytes()); } }
+        bytes
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Response::new(bytes))
+}
+
 fn apply_clips(audio: &Stereo, clips: &[Clip]) -> Stereo {
     let n = audio[0].len();
     let mut out: Stereo = [vec![0.0; n], vec![0.0; n]];
     let sr = SR as f64;
     for c in clips {
-        let [pos, s0, s1, gain, fin, fout] = *c;
+        if c.len() < 6 { continue; }
+        let (pos, s0, s1, gain, fin, fout) = (c[0], c[1], c[2], c[3], c[4], c[5]);
+        let rate = c.get(6).copied().filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
         if !(pos.is_finite() && s0.is_finite() && s1.is_finite()) || s1 <= s0 {
             continue;
         }
+        // a stretched clip renders its time-stretched segment; otherwise it reads the source directly
+        let stretched = ((rate - 1.0).abs() > 1e-6).then(|| stretch_segment(audio, s0, s1, rate));
         let len = s1 - s0;
-        let (p0, src0, frames) = ((pos * sr).round() as i64, (s0 * sr).round() as i64, (len * sr).round() as i64);
+        let (p0, src0) = ((pos * sr).round() as i64, (s0 * sr).round() as i64);
+        let frames = match &stretched { Some(st) => st[0].len() as i64, None => (len * sr).round() as i64 };
         let (fin_f, fout_f) = ((fin.max(0.0) * sr) as i64, (fout.max(0.0) * sr) as i64);
         for k in 0..frames {
             let (d, sidx) = (p0 + k, src0 + k);
-            if d < 0 || d as usize >= n || sidx < 0 || sidx as usize >= n {
+            if d < 0 || d as usize >= n || (stretched.is_none() && (sidx < 0 || sidx as usize >= n)) {
                 continue;
             }
             let mut g = gain;
@@ -1550,8 +1831,9 @@ fn apply_clips(audio: &Stereo, clips: &[Clip]) -> Stereo {
                 g *= (frames - k) as f64 / fout_f as f64;
             }
             let g = g as f32;
-            out[0][d as usize] += audio[0][sidx as usize] * g;
-            out[1][d as usize] += audio[1][sidx as usize] * g;
+            let (l, r) = match &stretched { Some(st) => (st[0][k as usize], st[1][k as usize]), None => (audio[0][sidx as usize], audio[1][sidx as usize]) };
+            out[0][d as usize] += l * g;
+            out[1][d as usize] += r * g;
         }
     }
     out
@@ -1626,6 +1908,8 @@ async fn export_mix(
     end: Option<f64>,
     master: Option<contour_engine::fx::FxParams>,
     master_gain_db: Option<f32>,
+    speed: Option<f64>,
+    semitones: Option<f32>,
 ) -> CmdResult<String> {
     let _guard = claim(&state)?;
     let (tracks, source_rate, base) = {
@@ -1682,6 +1966,8 @@ async fn export_mix(
             let wet = contour_engine::fx::reverb(&sends);
             for c in 0..2 { for (m, w) in mix[c].iter_mut().zip(&wet[c]) { *m += w; } }
         }
+        // speed and key (Signalsmith Stretch), then mastering, then the safety limiter: the preview's order
+        let mix = contour_engine::stretch::speed_key(&mix, speed.unwrap_or(1.0), semitones.unwrap_or(0.0));
         // mastering on the whole mix (as in the preview), then the safety limiter (look-ahead removed)
         let mut mix = match &master { Some(m) => contour_engine::fx::process_stem(&mix, m), None => mix };
         if let Some(db) = master_gain_db { if db.abs() > 0.01 { mix = contour_engine::scale(&mix, 10f32.powf(db / 20.0)); } }
@@ -1811,23 +2097,40 @@ fn window_glass(glass: State<'_, Glass>) -> &'static str {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    diag::install_panic_hook(); // crashes are written to the log
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build()) // remembers size, position and maximised state
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            if let Ok(dir) = app.path().app_log_dir() { diag::init(dir); }
+            // MP3 export uses the bundled FFmpeg
+            if let Ok(ff) = downloader::tool("ffmpeg") { contour_engine::audio::set_mp3_encoder(ff); }
             let models_dir = app.path().app_data_dir().map(|d| d.join("models")).unwrap_or_else(|_| PathBuf::from("models"));
             app.manage(AppState {
                 inner: Mutex::new(Inner::default()),
                 cancel: Arc::new(AtomicBool::new(false)),
                 busy: AtomicBool::new(false),
                 models_dir,
+                mix_cache: Arc::new(Mutex::new(Default::default())),
+                warp_cache: Arc::new(Mutex::new(Default::default())),
             });
             let glass = app.get_webview_window("main").map(|w| apply_glass(&w)).unwrap_or("");
             app.manage(Glass(glass));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            clip_pcm,
+            log_event,
+            mix_build,
+            mix_pcm,
+            mix_export,
+            lead_melody,
+            library_files,
+            scan_folder,
+            paths_exist,
+            diagnostics,
+            show_log,
             app_info,
             pick_audio,
             pick_folder,
@@ -1835,7 +2138,9 @@ pub fn run() {
             load_audio,
             clear_audio,
             pcm,
+            song_grid,
             separate,
+            prewarm,
             cancel,
             export,
             export_mix,

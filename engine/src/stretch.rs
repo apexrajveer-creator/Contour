@@ -128,6 +128,62 @@ pub fn warp_with(input: &Stereo, anchors: &[(usize, usize)], semitones: f32, for
 }
 
 
+/// Speed and key for a whole song or stem: `speed` 0.5 = half speed (twice as long), pitch kept;
+/// `semitones` transposes without changing the length. Neutral settings return the input untouched.
+pub fn speed_key(input: &Stereo, speed: f64, semitones: f32) -> Stereo {
+    let speed = speed.clamp(0.25, 4.0);
+    if (speed - 1.0).abs() < 1e-4 && semitones.abs() < 1e-3 {
+        return input.clone();
+    }
+    let n = input[0].len();
+    let out = ((n as f64) / speed).round() as usize;
+    warp_with(input, &[(0, 0), (n, out)], semitones, false)
+}
+
+/// [`speed_key`] for several stems at once, one thread each (the stretcher is single-threaded, so
+/// four stems finish in about the time of one). Results are identical to calling it in a loop.
+pub fn speed_key_many(inputs: &[&Stereo], speed: f64, semitones: f32) -> Vec<Stereo> {
+    in_parallel(inputs.len(), |i| speed_key(inputs[i], speed, semitones))
+}
+
+/// Run `job(0..count)` on separate threads (at most one per core) and return the results in order.
+pub fn in_parallel<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    if count <= 1 || cores <= 1 {
+        return (0..count).map(job).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<T>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    let run = || loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if i >= count {
+            break;
+        }
+        let value = job(i);
+        *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(value);
+    };
+    std::thread::scope(|s| {
+        for _ in 1..count.min(cores) {
+            s.spawn(run);
+        }
+        run();
+    });
+    slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner()).expect("worker finished")).collect()
+}
+
+/// A cheap identity for a piece of audio (length plus a few thousand evenly spaced samples), for
+/// caches that must notice when "the same song" is in fact a different one.
+pub fn fingerprint(x: &Stereo) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ x[0].len() as u64;
+    let step = (x[0].len() / 4096).max(1);
+    for ch in x {
+        for v in ch.iter().step_by(step) {
+            h = (h ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// Pitch-correct `input` (same length out) with a transposition that changes over time: `semis[k]`
 /// semitones for the `hop` samples starting at `k * hop`. Formants are preserved. Latency is
 /// compensated so corrections line up with the audio they were computed from.
@@ -225,5 +281,60 @@ mod tests {
         let crossings = mid.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as f64;
         let expect = 440.0 * 2f64.powf(2.0 / 12.0);
         assert!((crossings - expect).abs() / expect < 0.01, "measured {crossings} Hz, expected {expect:.1}");
+    }
+}
+
+#[cfg(test)]
+mod speed_key_tests {
+    use super::*;
+    const SR: f32 = 44_100.0;
+    fn tone(hz: f32, secs: f32) -> Stereo {
+        let x: Vec<f32> = (0..(SR * secs) as usize).map(|i| 0.5 * (2.0 * std::f32::consts::PI * hz * i as f32 / SR).sin()).collect();
+        [x.clone(), x]
+    }
+    /// Frequency from upward zero crossings in the steady middle of the signal.
+    fn freq(x: &[f32]) -> f32 {
+        let (a, b) = (x.len() / 4, 3 * x.len() / 4);
+        let ups = (a + 1..b).filter(|&i| x[i - 1] < 0.0 && x[i] >= 0.0).count();
+        ups as f32 / ((b - a) as f32 / SR)
+    }
+    #[test]
+    fn lengths_are_exact() {
+        let a = tone(440.0, 4.0);
+        for speed in [0.5, 0.8, 1.25, 1.5] {
+            let out = speed_key(&a, speed, 0.0);
+            let want = (a[0].len() as f64 / speed).round() as usize;
+            assert_eq!(out[0].len(), want, "speed {speed}");
+        }
+    }
+    #[test]
+    fn slower_keeps_the_pitch() {
+        let out = speed_key(&tone(440.0, 4.0), 0.6, 0.0);
+        let f = freq(&out[0]);
+        assert!((f - 440.0).abs() < 4.0, "pitch drifted to {f} Hz");
+    }
+    #[test]
+    fn an_octave_up_doubles_the_pitch_not_the_length() {
+        let a = tone(330.0, 4.0);
+        let out = speed_key(&a, 1.0, 12.0);
+        assert_eq!(out[0].len(), a[0].len());
+        let f = freq(&out[0]);
+        assert!((f - 660.0).abs() < 6.0, "expected about 660 Hz, got {f}");
+    }
+    #[test]
+    fn many_stems_at_once_match_one_at_a_time() {
+        let (a, b, c) = (tone(220.0, 1.5), tone(330.0, 1.5), tone(495.0, 1.5));
+        let together = speed_key_many(&[&a, &b, &c], 0.9, 1.0);
+        for (x, y) in [&a, &b, &c].iter().zip(&together) {
+            assert_eq!(speed_key(x, 0.9, 1.0)[0], y[0]);
+        }
+        assert_eq!(in_parallel(5, |i| i * i), vec![0, 1, 4, 9, 16]);
+        assert_ne!(fingerprint(&a), fingerprint(&b));
+        assert_eq!(fingerprint(&a), fingerprint(&a.clone()));
+    }
+    #[test]
+    fn neutral_is_untouched() {
+        let a = tone(440.0, 1.0);
+        assert_eq!(speed_key(&a, 1.0, 0.0)[0], a[0]);
     }
 }

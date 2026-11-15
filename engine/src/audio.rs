@@ -135,7 +135,19 @@ pub enum Format {
     Wav32f,
     Flac16,
     Flac24,
+    /// MP3 at 320, 256 or 192 kbps (constant bitrate), encoded by the bundled FFmpeg (LAME).
+    #[serde(alias = "mp3-320", alias = "mp3")]
+    Mp3_320,
+    #[serde(alias = "mp3-256")]
+    Mp3_256,
+    #[serde(alias = "mp3-192")]
+    Mp3_192,
 }
+
+/// Where FFmpeg is, for MP3 export; set once by the app at start-up.
+static MP3_ENCODER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+pub fn set_mp3_encoder(ffmpeg: std::path::PathBuf) { let _ = MP3_ENCODER.set(ffmpeg); }
+pub fn mp3_available() -> bool { MP3_ENCODER.get().is_some_and(|p| p.exists()) }
 
 impl Format {
     pub fn parse(s: &str) -> Option<Format> {
@@ -145,12 +157,16 @@ impl Format {
             "wav32f" => Format::Wav32f,
             "flac16" => Format::Flac16,
             "flac24" | "flac" => Format::Flac24,
+            "mp3-320" | "mp3" => Format::Mp3_320,
+            "mp3-256" => Format::Mp3_256,
+            "mp3-192" => Format::Mp3_192,
             _ => return None,
         })
     }
     pub fn extension(self) -> &'static str {
         match self {
             Format::Flac16 | Format::Flac24 => "flac",
+            Format::Mp3_320 | Format::Mp3_256 | Format::Mp3_192 => "mp3",
             _ => "wav",
         }
     }
@@ -192,6 +208,26 @@ pub fn write(path: &Path, audio: &Stereo, rate: u32, format: Format) -> Result<(
         std::fs::create_dir_all(dir)?;
     }
     match format {
+        Format::Mp3_320 | Format::Mp3_256 | Format::Mp3_192 => {
+            let kbps = match format { Format::Mp3_320 => 320, Format::Mp3_256 => 256, _ => 192 };
+            let ff = MP3_ENCODER.get().filter(|p| p.exists()).context("MP3 export needs FFmpeg, which comes with Contour; reinstall Contour to restore it")?;
+            // the full-quality render goes to a temporary 32-bit float file, then LAME encodes it
+            let tmp = path.with_extension("contour-tmp.wav");
+            write(&tmp, audio, rate, Format::Wav32f)?;
+            let mut cmd = std::process::Command::new(ff);
+            cmd.arg("-y").arg("-hide_banner").arg("-loglevel").arg("error").arg("-i").arg(&tmp)
+                .arg("-codec:a").arg("libmp3lame").arg("-b:a").arg(format!("{kbps}k")).arg("-id3v2_version").arg("3");
+            if rate > 48_000 { cmd.arg("-ar").arg("48000"); } // MP3 tops out at 48 kHz
+            cmd.arg(path);
+            #[cfg(windows)]
+            { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); } // no console window
+            let out = cmd.output().context("run FFmpeg for MP3 export");
+            let _ = std::fs::remove_file(&tmp);
+            let out = out?;
+            if !out.status.success() {
+                anyhow::bail!("MP3 encoding failed: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown error"));
+            }
+        }
         Format::Wav16 | Format::Wav24 | Format::Wav32f => {
             let (bits, float) = match format {
                 Format::Wav16 => (16, false),
@@ -305,3 +341,41 @@ pub fn cover_art(path: &Path) -> Option<(String, Vec<u8>)> {
     best.map(|(_, m, d)| (m, d))
 }
 
+#[cfg(test)]
+mod mp3_tests {
+    use super::*;
+    #[test]
+    fn mp3_export_round_trip() {
+        let Some(ff) = ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"].iter().map(std::path::PathBuf::from).find(|p| p.exists()) else { return };
+        set_mp3_encoder(ff);
+        let rate = 44_100u32;
+        let n = rate as usize * 3;
+        let tone: Vec<f32> = (0..n).map(|i| 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / rate as f32).sin()).collect();
+        let path = std::env::temp_dir().join("contour-mp3-test.mp3");
+        write(&path, &[tone.clone(), tone], rate, Format::parse("mp3-320").unwrap()).expect("mp3 export");
+        assert!(std::fs::metadata(&path).unwrap().len() > 50_000, "a 3 s 320 kbps file should be over 50 kB");
+        assert!(!path.with_extension("contour-tmp.wav").exists(), "the temporary file is removed");
+        let d = decode(&path).expect("decode the mp3");
+        let (back, back_rate) = (d.audio, d.rate);
+        assert_eq!(back_rate, rate);
+        let secs = back[0].len() as f32 / back_rate as f32;
+        assert!((secs - 3.0).abs() < 0.1, "length {secs} s");
+        let peak = back[0].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!((peak - 0.4).abs() < 0.05, "level {peak}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod format_names {
+    use super::Format;
+    /// Every name the interface sends must decode exactly as the export command decodes it (serde).
+    #[test]
+    fn interface_names_decode() {
+        for (name, want) in [("wav16", Format::Wav16), ("wav24", Format::Wav24), ("wav32f", Format::Wav32f), ("flac16", Format::Flac16), ("flac24", Format::Flac24),
+                             ("mp3-320", Format::Mp3_320), ("mp3-256", Format::Mp3_256), ("mp3-192", Format::Mp3_192), ("mp3", Format::Mp3_320), ("mp3_320", Format::Mp3_320)] {
+            let got: Format = serde_json::from_str(&format!("\"{name}\"")).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(got, want, "{name}");
+        }
+    }
+}

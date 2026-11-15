@@ -11,6 +11,8 @@
 //!   half-compensating make-up gain.
 //! - Width (0 … 1, 0.5 = as recorded): mid/side, side × 2·width.
 //! - Space: post-fader send to one shared Freeverb.
+//! - Creative effects: a one-knob DJ filter, phaser, flanger, tremolo, auto-pan, bit-crush, tape
+//!   wobble and a ping-pong echo.
 //! - Limiter: −1 dBFS ceiling, 5 ms look-ahead, 80 ms release; latency compensated in exports.
 
 use crate::{Stereo, SR};
@@ -49,6 +51,23 @@ pub struct FxParams {
     pub delay_ms: f32,
     pub delay_fb: f32,
     pub delay_mix: f32,
+    /// Echo bounces between left and right (0 = off, 1 = on).
+    pub delay_pong: f32,
+    /// DJ filter, −1 … +1: left closes a low-pass (muffled), right opens a high-pass (thin). 0 = off.
+    pub filter: f32,
+    /// Phaser amount, 0 … 1.
+    pub phaser: f32,
+    /// Flanger amount, 0 … 1.
+    pub flanger: f32,
+    /// Tremolo depth, 0 … 1, and the rate (Hz) it shares with auto-pan.
+    pub tremolo: f32,
+    pub trem_hz: f32,
+    /// Auto-pan depth, 0 … 1.
+    pub autopan: f32,
+    /// Bit-crush / sample-rate reduction, 0 … 1.
+    pub crush: f32,
+    /// Tape wobble (slow pitch drift and flutter), 0 … 1.
+    pub wobble: f32,
 }
 impl Default for FxParams {
     fn default() -> Self {
@@ -57,6 +76,7 @@ impl Default for FxParams {
             gate: -90.0, lowcut: 0.0, eq_low: 0.0, eq_mid: 0.0, eq_mid_f: 1000.0, eq_high: 0.0, deess: 0.0,
             comp: 0.0, comp_ratio: 4.0, comp_attack: 10.0, comp_release: 120.0, comp_makeup: 0.0,
             drive: 0.0, chorus: 0.0, delay_ms: 0.0, delay_fb: 0.35, delay_mix: 0.25,
+            delay_pong: 0.0, filter: 0.0, phaser: 0.0, flanger: 0.0, tremolo: 0.0, trem_hz: 4.0, autopan: 0.0, crush: 0.0, wobble: 0.0,
         }
     }
 }
@@ -66,6 +86,8 @@ impl FxParams {
         self.warmth.abs() < 1e-4 && self.clarity.abs() < 1e-4 && self.punch.abs() < 1e-4 && (self.width - 0.5).abs() < 1e-4
             && self.gate <= -89.0 && self.lowcut < 1.0 && self.eq_low.abs() < 1e-3 && self.eq_mid.abs() < 1e-3 && self.eq_high.abs() < 1e-3
             && self.deess < 1e-4 && self.comp > -0.01 && self.drive < 1e-4 && self.chorus < 1e-4 && self.delay_ms < 1.0
+            && self.filter.abs() < 0.01 && self.phaser < 1e-4 && self.flanger < 1e-4 && self.tremolo < 1e-4 && self.autopan < 1e-4
+            && self.crush < 1e-4 && self.wobble < 1e-4
     }
     /// Send level into the shared reverb.
     pub fn send(&self) -> f32 {
@@ -114,6 +136,11 @@ impl Biquad {
         let (c, alpha) = (w.cos(), w.sin() / (2.0 * q));
         Self::new([(1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
     }
+    fn low_pass(f: f64, q: f64) -> Self {
+        let w = 2.0 * std::f64::consts::PI * f / SR as f64;
+        let (c, alpha) = (w.cos(), w.sin() / (2.0 * q));
+        Self::new([(1.0 - c) / 2.0, 1.0 - c, (1.0 - c) / 2.0], [1.0 + alpha, -2.0 * c, 1.0 - alpha])
+    }
     fn peaking(f: f64, q: f64, db: f64) -> Self {
         let a = 10f64.powf(db / 40.0);
         let w = 2.0 * std::f64::consts::PI * f / SR as f64;
@@ -134,6 +161,9 @@ fn coef(seconds: f64) -> f64 {
     1.0 - (-1.0 / (seconds.max(1e-5) * SR as f64)).exp()
 }
 const CHORUS_LEN: usize = 4096; // > 30 ms at 96 kHz
+const FLANGE_LEN: usize = 1024; // > 5 ms
+const WOBBLE_LEN: usize = 2048; // > 12 ms
+const PHASER_STAGES: usize = 4;
 
 /// Every per-stem effect, in signal order: gate, low cut, tone (Warmth, Clarity, three-band EQ),
 /// de-esser, Punch, compressor, saturation, chorus, echo, width. The shared reverb is a send.
@@ -153,6 +183,13 @@ pub struct StemProc {
     drive: f64, pre: f64, dmix: f64, norm: f64,
     ch: f64, cbuf: [Vec<f64>; 2],
     d_on: bool, d_len: usize, d_n: usize, d_fb: f64, d_mix: f64, dbuf: [Vec<f64>; 2],
+    pong: bool,
+    flt: f64, fbq: Biquad,
+    cr: f64, cr_hold: usize, cr_q: f64, cr_mix: f64, cr_held: [f64; 2],
+    ph: f64, ph_a: [f64; 2], ph_x: [[f64; PHASER_STAGES]; 2], ph_y: [[f64; PHASER_STAGES]; 2], ph_last: [f64; 2],
+    fl: f64, fbuf: [Vec<f64>; 2], fl_last: [f64; 2],
+    wb: f64, wbuf: [Vec<f64>; 2],
+    tr: f64, tr_hz: f64, ap: f64,
     started: bool,
 }
 fn keep(old: &Biquad, mut new: Biquad) -> Biquad {
@@ -175,6 +212,13 @@ impl StemProc {
             drive: 0.0, pre: 1.0, dmix: 0.0, norm: 1.0,
             ch: 0.0, cbuf: [vec![0.0; CHORUS_LEN], vec![0.0; CHORUS_LEN]],
             d_on: false, d_len, d_n: 1, d_fb: 0.0, d_mix: 0.0, dbuf: [vec![0.0; d_len], vec![0.0; d_len]],
+            pong: false,
+            flt: 0.0, fbq: z,
+            cr: 0.0, cr_hold: 1, cr_q: 32768.0, cr_mix: 0.0, cr_held: [0.0; 2],
+            ph: 0.0, ph_a: [0.0; 2], ph_x: [[0.0; PHASER_STAGES]; 2], ph_y: [[0.0; PHASER_STAGES]; 2], ph_last: [0.0; 2],
+            fl: 0.0, fbuf: [vec![0.0; FLANGE_LEN], vec![0.0; FLANGE_LEN]], fl_last: [0.0; 2],
+            wb: 0.0, wbuf: [vec![0.0; WOBBLE_LEN], vec![0.0; WOBBLE_LEN]],
+            tr: 0.0, tr_hz: 4.0, ap: 0.0,
             started: false,
         };
         s.set(p);
@@ -224,6 +268,22 @@ impl StemProc {
         self.d_n = ((dms * sr / 1000.0).round() as usize).clamp(1, self.d_len - 1);
         self.d_fb = (p.delay_fb as f64).clamp(0.0, 0.9);
         self.d_mix = (p.delay_mix as f64).clamp(0.0, 1.0);
+        self.pong = p.delay_pong > 0.5;
+        // DJ filter: left of centre a low-pass closes from 20 kHz to 200 Hz, right a high-pass opens from 20 Hz to 4 kHz
+        self.flt = (p.filter as f64).clamp(-1.0, 1.0);
+        let fa = self.flt.abs();
+        self.fbq = keep(&self.fbq, if self.flt < 0.0 { Biquad::low_pass(20000.0 * (0.01f64).powf(fa), 0.9 + 0.8 * fa) } else { Biquad::high_pass(20.0 * (200.0f64).powf(fa), 0.9 + 0.8 * fa) });
+        // crush: hold each sample for longer and round it to fewer bits
+        self.cr = p.crush.clamp(0.0, 1.0) as f64;
+        self.cr_hold = 1 + (self.cr * 24.0).floor() as usize;
+        self.cr_q = 2f64.powf(15.0 - 12.0 * self.cr);
+        self.cr_mix = (self.cr * 2.0).min(1.0);
+        self.ph = p.phaser.clamp(0.0, 1.0) as f64;
+        self.fl = p.flanger.clamp(0.0, 1.0) as f64;
+        self.wb = p.wobble.clamp(0.0, 1.0) as f64;
+        self.tr = p.tremolo.clamp(0.0, 1.0) as f64;
+        self.tr_hz = (p.trem_hz as f64).clamp(0.05, 20.0);
+        self.ap = p.autopan.clamp(0.0, 1.0) as f64;
     }
     /// One stereo sample; `i` is the sample's index from the start of the stream.
     #[inline]
@@ -278,6 +338,55 @@ impl StemProc {
         if self.drive > 0.0 {
             for c2 in 0..2 { x[c2] = x[c2] * (1.0 - self.dmix) + ((self.pre * x[c2]).tanh() / self.norm) * self.dmix; }
         }
+        let tau = 2.0 * std::f64::consts::PI;
+        if self.cr > 0.0 {
+            if i % self.cr_hold == 0 {
+                for c2 in 0..2 { self.cr_held[c2] = (x[c2] * self.cr_q + 0.5).floor() / self.cr_q; }
+            }
+            for c2 in 0..2 { x[c2] = x[c2] * (1.0 - self.cr_mix) + self.cr_held[c2] * self.cr_mix; }
+        }
+        if self.flt.abs() >= 0.01 {
+            for c2 in 0..2 { x[c2] = self.fbq.run(c2, x[c2]); }
+        }
+        if self.ph > 0.0 {
+            // four all-pass stages swept between 300 Hz and 3 kHz, with a little feedback
+            if i % 16 == 0 {
+                for c2 in 0..2 {
+                    let sweep = 0.5 + 0.5 * (tau * 0.35 * i as f64 / sr + c2 as f64 * 0.6).sin();
+                    let t = (std::f64::consts::PI * 300.0 * (10.0f64).powf(sweep) / sr).tan();
+                    self.ph_a[c2] = (t - 1.0) / (t + 1.0);
+                }
+            }
+            for c2 in 0..2 {
+                let a = self.ph_a[c2];
+                let mut v = x[c2] + 0.5 * self.ph * self.ph_last[c2];
+                for st in 0..PHASER_STAGES {
+                    let y = a * v + self.ph_x[c2][st] - a * self.ph_y[c2][st];
+                    self.ph_x[c2][st] = v;
+                    self.ph_y[c2][st] = y;
+                    v = y;
+                }
+                self.ph_last[c2] = v;
+                x[c2] = (x[c2] + self.ph * v) / (1.0 + 0.3 * self.ph);
+            }
+        }
+        if self.fl > 0.0 {
+            let wpos = i % FLANGE_LEN;
+            for c2 in 0..2 {
+                self.fbuf[c2][wpos] = x[c2] + 0.6 * self.fl * self.fl_last[c2];
+                let d = (0.0015 + 0.0012 * (tau * 0.22 * i as f64 / sr + c2 as f64 * std::f64::consts::FRAC_PI_2).sin()) * sr;
+                let rp = i as f64 - d;
+                if rp >= 0.0 {
+                    let i0 = rp.floor();
+                    let fr = rp - i0;
+                    let a = self.fbuf[c2][(i0 as usize) % FLANGE_LEN];
+                    let b = self.fbuf[c2][(i0 as usize + 1) % FLANGE_LEN];
+                    let y = a + (b - a) * fr;
+                    self.fl_last[c2] = y;
+                    x[c2] = (x[c2] + self.fl * y) / (1.0 + 0.4 * self.fl);
+                }
+            }
+        }
         if self.ch > 0.0 {
             let (c_base, c_depth, c_rate) = (0.015 * sr, 0.004 * sr, 0.9);
             let ph = 2.0 * std::f64::consts::PI * c_rate * i as f64 / sr;
@@ -296,12 +405,54 @@ impl StemProc {
                 }
             }
         }
+        if self.wb > 0.0 {
+            // the whole signal through a slowly drifting delay: pitch wow, plus a faster flutter
+            let wpos = i % WOBBLE_LEN;
+            let t = i as f64 / sr;
+            let d = (0.006 + self.wb * (0.0018 * (tau * 0.7 * t).sin() + 0.0002 * (tau * 6.3 * t).sin())) * sr;
+            for c2 in 0..2 {
+                self.wbuf[c2][wpos] = x[c2];
+                let rp = i as f64 - d;
+                if rp >= 0.0 {
+                    let i0 = rp.floor();
+                    let fr = rp - i0;
+                    let a = self.wbuf[c2][(i0 as usize) % WOBBLE_LEN];
+                    let b = self.wbuf[c2][(i0 as usize + 1) % WOBBLE_LEN];
+                    x[c2] = a + (b - a) * fr;
+                } else {
+                    x[c2] = 0.0;
+                }
+            }
+        }
         if self.d_on {
             let wpos = i % self.d_len;
-            for c2 in 0..2 {
-                let y = self.dbuf[c2][(wpos + self.d_len - self.d_n) % self.d_len];
-                self.dbuf[c2][wpos] = x[c2] + y * self.d_fb;
-                x[c2] += self.d_mix * y;
+            let rpos = (wpos + self.d_len - self.d_n) % self.d_len;
+            if self.pong {
+                // the echo is fed in mono on the left and crosses sides on every repeat
+                let (yl, yr) = (self.dbuf[0][rpos], self.dbuf[1][rpos]);
+                self.dbuf[0][wpos] = (x[0] + x[1]) * 0.5 + yr * self.d_fb;
+                self.dbuf[1][wpos] = yl * self.d_fb;
+                x[0] += self.d_mix * yl;
+                x[1] += self.d_mix * yr;
+            } else {
+                for c2 in 0..2 {
+                    let y = self.dbuf[c2][rpos];
+                    self.dbuf[c2][wpos] = x[c2] + y * self.d_fb;
+                    x[c2] += self.d_mix * y;
+                }
+            }
+        }
+        if self.tr > 0.0 || self.ap > 0.0 {
+            let lfo = tau * self.tr_hz * i as f64 / sr;
+            if self.tr > 0.0 {
+                let g = 1.0 - self.tr * (0.5 - 0.5 * lfo.cos());
+                x[0] *= g;
+                x[1] *= g;
+            }
+            if self.ap > 0.0 {
+                let a = (self.ap * lfo.sin() + 1.0) * std::f64::consts::FRAC_PI_4;
+                x[0] *= a.cos() * std::f64::consts::SQRT_2;
+                x[1] *= a.sin() * std::f64::consts::SQRT_2;
             }
         }
         let (m, s) = ((x[0] + x[1]) * 0.5, (x[0] - x[1]) * 0.5 * 2.0 * self.wd);
@@ -349,6 +500,8 @@ pub fn set_control(p: &mut FxParams, key: &str, v: f64) {
         "eq_high" => p.eq_high = v, "deess" => p.deess = v, "comp" => p.comp = v, "comp_ratio" => p.comp_ratio = v,
         "comp_attack" => p.comp_attack = v, "comp_release" => p.comp_release = v, "comp_makeup" => p.comp_makeup = v,
         "drive" => p.drive = v, "chorus" => p.chorus = v, "delay_ms" => p.delay_ms = v, "delay_fb" => p.delay_fb = v, "delay_mix" => p.delay_mix = v,
+        "delay_pong" => p.delay_pong = v, "filter" => p.filter = v, "phaser" => p.phaser = v, "flanger" => p.flanger = v,
+        "tremolo" => p.tremolo = v, "trem_hz" => p.trem_hz = v, "autopan" => p.autopan = v, "crush" => p.crush = v, "wobble" => p.wobble = v,
         _ => {} // volume and pan are applied by the mixer, not here
     }
 }

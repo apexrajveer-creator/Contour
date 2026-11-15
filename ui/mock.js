@@ -203,6 +203,7 @@
       store['rec_' + k] = [ch, ch];
       return { id: 'rec_' + k, label: 'Recording ' + k, kind: 'lane', leaf: true, peaks: peaks(store['rec_' + k]) };
     },
+    song_grid: async () => { await new Promise(r => setTimeout(r, 200)); const period = 60 / BPM, beats = []; for (let t = 0.12; t < DUR; t += period) beats.push(t); return { bpm: BPM, beats, downbeats: beats.filter((_, i) => i % 4 === 0), key: 9, minor: true }; },
     sync_stem: async ({ id }) => { await new Promise(r => setTimeout(r, 250)); store.__orig = store.__orig || {}; store.__orig[id] = store.__orig[id] || store[id]; return { stem: { id, label: id, kind: 'stem', leaf: true, peaks: peaks(store[id]) }, moved: 12 }; },
     yt_available: () => true,
     yt_search: async ({ query }) => { window.__ytCalls = (window.__ytCalls || 0) + 1; await new Promise(r => setTimeout(r, 600)); if (window.__ytFail) throw 'YouTube is asking to confirm you are not a bot. Try again in a little while, or update yt-dlp.'; return Array.from({ length: 12 }, (_, i) => ({ id: 'demo' + String(i).padStart(7, '0'), title: `${query} (preview result ${i + 1})`, channel: ['Echelon Music', 'Demo Channel', 'Preview Records'][i % 3], duration: 150 + i * 17, thumb: '' })); },
@@ -227,6 +228,45 @@
       const pcm = new Int16Array(out, 4);
       for (let c = 0; c < 2; c++) for (let i = 0; i < N; i++) pcm[c * N + i] = Math.max(-32768, Math.min(32767, Math.round(a[c][i] * k)));
       return out;
+    },
+    library_files: () => (window.__mockLibrary || []).map((n, i) => [`~/Downloads/${n}`, n, Date.now() - i * 3600e3]),
+    paths_exist: ({ paths }) => paths.map(() => true),
+    pick_folder: () => window.__mockFolder || null,
+    scan_folder: ({ path }) => (window.__mockAlbum || []).map(n => [`${path}/${n}`, n]),
+    lead_melody: async () => { const m = await window.__TAURI__.core.invoke('vocal_melody'); (window.__mock ||= {}).lead = ((window.__mock || {}).lead || 0) + 1; return { ...m, key: '' }; },
+    // a realistic Club transition for the Mix screen (the app computes this in the engine)
+    mix_build: ({ style, bars, aOut }) => {
+      const L = bars || (style === 'smooth' ? 16 : style === 'drop' ? 4 : style === 'echo' ? 2 : 8), bar = 2.2, start = aOut || 13.2, end = start + L * bar, used = style === 'auto' ? 'club' : style;
+      const view = [Math.max(0, start - 8 * bar), end + 8 * bar], cols = 720, T = t => view[0] + (t / cols) * (view[1] - view[0]);
+      const env = (t, beat) => { const ph = (t / (bar / 4)) % 1; return Math.exp(-ph * 9) * 0.9 * beat + 0.18 + 0.12 * Math.sin(t * 3.1) ** 2; };
+      const aFull = [], aLow = [], bFull = [], bLow = [];
+      for (let k = 0; k < cols; k++) {
+        const t = T(k), fa = t < start ? 1 : t > end + bar ? 0 : Math.max(0, 1 - (t - start) / (L * bar)), fb = t < start ? 0 : Math.min(1, (t - start) / (L * bar * 0.6));
+        aFull.push(env(t, 1) * fa); aLow.push(env(t, 1) * 0.55 * fa * (t > start + L * bar / 2 ? 0 : 1));
+        bFull.push(env(t + 0.3, 1) * fb * 0.95); bLow.push(env(t + 0.3, 1) * 0.5 * fb * (t > start + L * bar / 2 ? 1 : 0));
+      }
+      const h = L / 2, o = x => start + x * bar;
+      const curves = [
+        ['a', 'bass', [[0, 1], [h, 1], [h + 0.06, 0]]], ['a', 'drums', [[0, 1], [h, 1], [h + L * 0.25, 0]]], ['a', 'other', [[0, 1], [L * 0.25, 1], [L, 0]]], ['a', 'vocals', [[0, 1], [L * 0.2, 0]]],
+        ['b', 'bass', [[0, 0], [h, 0], [h + 0.06, 1]]], ['b', 'drums', [[0, 0], [L * 0.4, 1]]], ['b', 'other', [[0, 0], [L * 0.2, 0.25], [L * 0.75, 1]]], ['b', 'vocals', [[0, 0], [L - 0.5, 0], [L, 1]]],
+      ].map(([side, stem, pts]) => ({ side, stem, points: pts.map(([x, g]) => [o(x), g]) }));
+      return { plan: { style: used, bars: L, a_out: start, b_in: 4.4, speed: 1, semitones: 1, bar, a_phrases: [8.8, 13.2, 17.6, 22], note: '' },
+        start, swap: start + h * bar, end, duration: end + 20, curves, view, a_full: aFull, a_low: aLow, b_full: bFull, b_low: bLow,
+        a: { name: 'Metro Boomin - Trance (Official Audio) [abcdefghij1].flac', path: '~/Music/trance.flac', duration: 194, bpm: 109, camelot: '12A' },
+        b: { name: 'Don Toliver - You (Official Audio) [abcdefghij2].flac', path: '~/Music/you.flac', duration: 213, bpm: 109, camelot: '2B' } };
+    },
+    mix_pcm: () => { const n = 44100 * 40, f = new Float32Array(n * 2); for (let i = 0; i < n; i++) { const t = i / 44100, v = 0.2 * Math.exp(-((t * 109 / 60) % 1) * 8) * Math.sin(2 * Math.PI * 60 * t); f[i] = f[n + i] = v; } return f.buffer; },
+    mix_export: ({ path, format }) => `${path}.${format.startsWith('mp3') ? 'mp3' : format.startsWith('flac') ? 'flac' : 'wav'}`,
+    log_event: ({ level, message }) => { ((window.__mock ||= {}).logs ||= []).push(`[${level}] ${message}`); return null; },
+    diagnostics: () => `Contour (preview)\nSystem: browser\n\n── Recent log ──\n${((window.__mock || {}).logs || []).join('\n')}`,
+    show_log: () => null,
+    // stretched clip audio (the app uses Signalsmith Stretch; a plain resample stands in for testing)
+    clip_pcm: ({ id, src0, src1, rate }) => {
+      const a = store[id], s0 = Math.round(src0 * SR), s1 = Math.round(src1 * SR), out = Math.max(1, Math.round((s1 - s0) / rate));
+      const buf = new Float32Array(out * 2);
+      for (let c = 0; c < 2; c++) for (let i = 0; i < out; i++) buf[c * out + i] = a[c][Math.min(N - 1, s0 + Math.floor(i * rate))] || 0;
+      if (window.__mock) window.__mock.clipPcm = (window.__mock.clipPcm || 0) + 1;
+      return buf.buffer;
     },
     export: ({ ids }) => ids.map(i => `~/Music/Stems/Demo song: stems/Demo song - ${i}.wav`),
     export_mix: (args) => { if (window.__mock) window.__mock.lastMix = args; return `~/Music/Stems/Demo song: stems/Demo song - ${args.name}.wav`; },

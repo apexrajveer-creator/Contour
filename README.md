@@ -13,7 +13,6 @@ All on your own computer. Nothing is ever uploaded.
 [![Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-4fd1c5)](#system-requirements)
 [![License](https://img.shields.io/github/license/apexrajveer-creator/contour?color=9aa6b8)](LICENSE)
 [![CI](https://github.com/apexrajveer-creator/contour/actions/workflows/ci.yml/badge.svg)](https://github.com/apexrajveer-creator/contour/actions/workflows/ci.yml)
-![Downloads](https://img.shields.io/github/downloads/apexrajveer-creator/Contour/total?style=for-the-badge&logo=github&label=Downloads)
 
 <img src="docs/screenshots/studio.jpg" alt="Contour Studio: stems on a timeline, with a vocal's Sound drawer open on the Dynamics tab" width="100%">
 
@@ -33,6 +32,8 @@ All on your own computer. Nothing is ever uploaded.
 - **A full channel per stem:** low cut, three-band EQ, compressor, gate, de-esser, drive, chorus and echo, with 29 described presets.
 - **Party mode in Sing,** fairer grading, and melodies that no longer mistake instruments for singing.
 - **Album colours:** Contour can take on each song's colours, from its cover art or its sound.
+- **Speed and key:** make any song faster, slower, higher or lower, with the pitch or speed left untouched.
+- **Save as MP3,** plus WAV and FLAC.
 - **Search song:** find a song on YouTube from inside Contour and open it in one click.
 - **Smooth zoom and scroll,** a custom icon set, fluid motion, and Recent songs and projects.
 
@@ -116,6 +117,8 @@ Estimates; your hardware may differ. The first run of each model is slower while
 </details>
 
 ## Quality
+
+The separation research (benchmark harness, protocol and findings) lives in [research/](research/README.md).
 
 Vocal separation quality (SDR, higher is better) on three MUSDB18 test tracks:
 

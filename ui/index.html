@@ -22,7 +22,8 @@
         <button role="radio" data-mode="mashup" aria-checked="false">Mashup</button>
         <button role="radio" data-mode="karaoke" aria-checked="false">Sing</button>
       </div>
-      <button class="icon-btn" id="open-models" aria-label="Manage models" title="Models">
+      <button class="icon-btn" id="open-library" aria-label="Library" title="Library (Ctrl+L)"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.6"/><rect x="11" y="3" width="6" height="6" rx="1.6"/><rect x="3" y="11" width="6" height="6" rx="1.6"/><rect x="11" y="11" width="6" height="6" rx="1.6"/></svg></button>
+        <button class="icon-btn" id="open-models" aria-label="Manage models" title="Models">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 17 6.3v7.4L10 17.5 3 13.7V6.3Z"/><path d="M3 6.3 10 10l7-3.7M10 10v7.5"/></svg>
       </button>
       <div class="window-controls" aria-label="Window controls">
@@ -175,6 +176,7 @@
       <button class="toggle drawer-btn" id="export-drawer" aria-pressed="false" title="Show export options">Export</button>
       <button class="toggle" id="tool-split" aria-pressed="false" title="Split tool (C) · S splits at the playhead">Split</button>
       <button class="toggle" id="snap" aria-pressed="true" title="Snap to grid, playhead and clip edges (G) · hold Alt to move freely">Snap</button>
+      <button class="toggle" id="metro" aria-pressed="false" title="Metronome: a click on the song’s beats while it plays">Click</button>
       <button class="toggle" id="curves" aria-pressed="false" title="Draw volume curves on the lanes (A)">Curves</button>
       <button class="toggle" id="mixer-toggle" aria-pressed="false" title="Channel strips, levels and one-click mastering">Mixer</button>
           <button class="toggle" id="null" aria-pressed="false" title="Plays the original minus the sum of the stems: what the separation missed">Null test</button><button class="toggle rec-btn" id="rec" aria-pressed="false" title="Record from your microphone onto a new lane (R)"><i aria-hidden="true"></i>Rec</button>
@@ -250,40 +252,40 @@
   <!-- ═════════════ SING ═════════════ -->
   <main class="karaoke" id="karaoke">
     <section class="sing-setup" id="sing-setup">
-      <h2 class="sing-title" id="sing-song">Choose a song</h2>
-      <p class="sing-sub" id="sing-sub"></p>
-      <div class="sing-actions">
-        <button class="primary big" id="sing-start" disabled>Start singing</button>
-        <button class="ghost" id="sing-choose">Choose a song…</button>
-        <button class="ghost" id="sing-import" title="Bring in a vocal you recorded elsewhere; it's lined up with the song automatically">Import a take…</button>
-        <button class="ghost" id="sing-tune-take" hidden>Tune your take</button>
-      </div>
-      <div class="sing-lyrics-row">
-        <button class="ghost" id="sing-lyrics-get">Get lyrics</button>
-        <select id="sing-lang" aria-label="Language of the song">
+        <h2 class="sing-title" id="sing-song">Choose a song</h2>
+        <p class="sing-sub" id="sing-sub"></p>
+        <div class="sing-actions">
+          <button class="primary big" id="sing-start" disabled>Start singing</button>
+          <button class="ghost" id="sing-choose">Choose a song…</button>
+          <button class="ghost" id="sing-import" title="Bring in a vocal you recorded elsewhere; it's lined up with the song automatically">Import a take…</button>
+          <button class="ghost" id="sing-tune-take" hidden>Tune your take</button>
+        </div>
+        <div class="sing-lyrics-row">
+          <button class="ghost" id="sing-lyrics-get">Get lyrics</button>
+          <select id="sing-lang" aria-label="Language of the song">
           <option value="">Language: detect</option><option value="en">English</option><option value="hi">Hindi</option><option value="ta">Tamil</option>
           <option value="te">Telugu</option><option value="pa">Punjabi</option><option value="es">Spanish</option><option value="fr">French</option>
           <option value="de">German</option><option value="pt">Portuguese</option><option value="it">Italian</option><option value="ja">Japanese</option>
           <option value="ko">Korean</option><option value="zh">Chinese</option>
         </select>
-        <span class="sing-lyrics-status" id="sing-lyrics-status"></span>
-        <button class="ghost tiny" id="sing-lyrics-edit" hidden>Edit</button>
-      </div>
-      <div class="party" id="party">
-        <label class="switch"><input type="checkbox" id="party-on"><i></i>Party mode</label>
-        <div class="party-panel" id="party-panel" hidden>
-          <ul class="party-singers" id="party-singers"></ul>
-          <div class="party-row"><button type="button" class="ghost tiny" id="party-add">+ Add singer</button><button type="button" class="ghost tiny" id="party-edit" hidden>Edit parts</button></div>
-          <p class="party-parts" id="party-parts"></p>
+          <span class="sing-lyrics-status" id="sing-lyrics-status"></span>
+          <button class="ghost tiny" id="sing-lyrics-edit" hidden>Edit</button>
         </div>
-      </div>
-      <div class="sing-options">
-        <label class="sing-opt"><span class="label">Microphone</span><select id="sing-mic"><option value="">Default microphone</option></select></label>
-        <label class="sing-opt"><span class="label">Guide vocal</span><input type="range" id="sing-guide" min="0" max="100" value="15"></label>
-        <label class="sing-opt"><span class="label">Sync</span><input type="range" id="sing-sync" min="-200" max="300" step="5" value="0"><output id="sing-sync-v">auto</output></label>
-      </div>
-      <p class="sing-hint" id="sing-hint">Use headphones, so the music doesn't leak into your take.</p>
-    </section>
+        <div class="party" id="party">
+          <label class="switch"><input type="checkbox" id="party-on"><i></i>Party mode</label>
+          <div class="party-panel" id="party-panel" hidden>
+            <ul class="party-singers" id="party-singers"></ul>
+            <div class="party-row"><button type="button" class="ghost tiny" id="party-add">+ Add singer</button><button type="button" class="ghost tiny" id="party-edit" hidden>Edit parts</button></div>
+            <p class="party-parts" id="party-parts"></p>
+          </div>
+        </div>
+        <div class="sing-options">
+          <label class="sing-opt"><span class="label">Microphone</span><select id="sing-mic"><option value="">Default microphone</option></select></label>
+          <label class="sing-opt"><span class="label">Guide vocal</span><input type="range" id="sing-guide" min="0" max="100" value="15"></label>
+          <label class="sing-opt"><span class="label">Sync</span><input type="range" id="sing-sync" min="-200" max="300" step="5" value="0"><output id="sing-sync-v">auto</output></label>
+        </div>
+        <p class="sing-hint" id="sing-hint">Use headphones, so the music doesn't leak into your take.</p>
+      </section>
     <section class="sing-stage" id="sing-stage" hidden>
       <div class="sing-hud">
         <div><span id="sing-score">-</span><small>on pitch</small></div>
@@ -353,6 +355,7 @@
         <select id="format">
           <option value="wav24">WAV 24-bit</option><option value="wav32f">WAV 32-bit float</option><option value="wav16">WAV 16-bit, dithered</option>
           <option value="flac24">FLAC 24-bit</option><option value="flac16">FLAC 16-bit, dithered</option>
+          <option value="mp3-320">MP3 320 kbps</option><option value="mp3-256">MP3 256 kbps</option><option value="mp3-192">MP3 192 kbps</option>
         </select></div>
       <div class="field"><label class="label" for="rate">Sample rate</label>
         <select id="rate"><option value="">Same as source</option><option value="44100">44.1 kHz</option><option value="48000">48 kHz</option><option value="96000">96 kHz</option></select></div>
@@ -393,6 +396,10 @@
     <section class="sheet-section">
       <h3>Models</h3>
       <div id="models-table"></div>
+    </section>
+    <section class="sheet-section">
+      <h3>Help</h3>
+      <div class="setting-row"><span>Diagnostics</span><span class="setting-value">For bug reports; nothing is sent anywhere.</span><span class="help-actions"><button class="ghost" id="copy-diagnostics" type="button">Copy</button><button class="ghost" id="show-log" type="button">Show log</button></span></div>
     </section>
     <div class="sheet-foot"><span class="dim" id="models-total"></span><button class="primary" id="download-all">Download all</button></div>
     <footer class="credit">
@@ -477,10 +484,14 @@
 <script src="mock.js"></script>
 <script src="workflow.js"></script>
 <script src="product.js"></script>
+<script src="diagnostics.js"></script>
+<script src="nativefeel.js"></script>
+<script src="songinfo.js"></script>
 <script src="app.js"></script>
 <script src="clips.js"></script>
 <script src="karaoke.js"></script>
 <script src="sound.js"></script>
+<script src="beatgrid.js"></script>
 <script src="livetune.js"></script>
 <script src="polish.js"></script>
 <script src="fluid.js"></script>
@@ -488,6 +499,11 @@
 <script src="icons.js"></script>
 <script src="recents.js"></script>
 <script src="mixer.js"></script>
+<script src="speed.js"></script>
+<script src="vendor/ogl.min.js"></script>
+<script src="carousel.js"></script>
+<script src="library.js"></script>
+<script src="djmix.js"></script>
 <script src="downloader.js"></script>
 </body>
 </html>

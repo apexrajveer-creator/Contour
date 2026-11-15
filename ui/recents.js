@@ -29,10 +29,11 @@
     const list = load();
     box.hidden = !list.length;
     if (!list.length) { box.innerHTML = ''; return; }
-    box.innerHTML = `<div class="recents-head"><h2>Recent</h2><button type="button" class="recents-clear">Clear</button></div>
+    box.innerHTML = `<div class="recents-head"><h2>Recent</h2><button type="button" class="recents-all">See all</button><button type="button" class="recents-clear">Clear</button></div>
       <ul>${list.map(r => `<li><button type="button" class="recent" data-path="${esc(r.path)}" data-kind="${r.kind}" title="${esc(r.path)}">
-        <span class="recent-ic">${ICON[r.kind] || ICON.song}</span><span class="recent-name">${esc(r.name)}</span><span class="recent-when">${ago(r.at)}</span></button></li>`).join('')}</ul>`;
+        <span class="recent-ic">${ICON[r.kind] || ICON.song}</span><span class="recent-name">${esc(r.kind === 'song' && window.songLabel ? songLabel(r.name) : r.name)}</span><span class="recent-when">${ago(r.at)}</span></button></li>`).join('')}</ul>`;
     box.querySelector('.recents-clear').onclick = () => { save([]); render(); };
+    box.querySelector('.recents-all').onclick = () => window.ContourLibrary?.open();
     box.querySelectorAll('.recent').forEach(b => b.addEventListener('click', () => reopen(b.dataset.kind, b.dataset.path)));
   }
   async function reopen(kind, path) {

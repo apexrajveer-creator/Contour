@@ -30,7 +30,7 @@ fn stop(mut c: Child) {
     let _ = c.wait();
 }
 
-fn tool(name: &str) -> Result<PathBuf, String> {
+pub(crate) fn tool(name: &str) -> Result<PathBuf, String> {
     let dir = std::env::current_exe().map_err(|e| e.to_string())?.parent().map(Path::to_path_buf).ok_or("no app folder")?;
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     let p = dir.join(file);
@@ -133,6 +133,17 @@ struct DlProgress {
     stage: String,
 }
 
+/// The finished FLAC for a video, found on disk by its id. Success is decided by this, not by yt-dlp's
+/// exit code or printed path: a failed cover-art step exits with an error after the song is saved, and on
+/// Windows a printed path with non-English characters can come back in the wrong encoding.
+fn finished_flac(dir: &Path, tag: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let done = n.contains(tag) && n.ends_with(".flac") && !n.contains(".temp.") && !n.contains(".part");
+        (done && e.metadata().map(|m| m.len() > 10_000).unwrap_or(false)).then(|| e.path())
+    })
+}
+
 /// Download one result's best audio as FLAC; returns the file's path. Emits `dl-progress`.
 #[tauri::command]
 pub async fn yt_download(app: AppHandle, id: String) -> Result<String, String> {
@@ -145,21 +156,16 @@ pub async fn yt_download(app: AppHandle, id: String) -> Result<String, String> {
     if ACTIVE.lock().unwrap().is_some() { return Err("A download is already running.".into()); }
     // already downloaded: reuse it instantly
     let tag = format!("[{id}]");
-    if let Ok(rd) = std::fs::read_dir(&out_dir) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.contains(&tag) && n.ends_with(".flac") && e.metadata().map(|m| m.len() > 10_000).unwrap_or(false) {
-                let _ = app.emit("dl-progress", DlProgress { fraction: 1.0, stage: "Done".into() });
-                return Ok(e.path().display().to_string());
-            }
-        }
+    if let Some(f) = finished_flac(&out_dir, &tag) {
+        let _ = app.emit("dl-progress", DlProgress { fraction: 1.0, stage: "Done".into() });
+        return Ok(f.display().to_string());
     }
     let template = out_dir.join("%(title).120B [%(id)s].%(ext)s");
     let mut child = command(&yt)
         .args(["-f", "bestaudio/best", "-x", "--audio-format", "flac", "--audio-quality", "0"])
-        .args(["--no-playlist", "--newline", "--no-warnings", "--ignore-config", "--progress", "--no-mtime"])
+        .args(["--no-playlist", "--newline", "--no-warnings", "--ignore-config", "--progress", "--no-mtime", "--encoding", "utf-8"])
         .args(["--concurrent-fragments", "4", "--retries", "5", "--fragment-retries", "5", "--extractor-retries", "3", "--socket-timeout", "15"])
-        .args(["--embed-thumbnail", "--convert-thumbnails", "jpg"]) // the video's thumbnail becomes the song's cover (album colours use it)
+        .args(["--embed-thumbnail", "--write-thumbnail", "--convert-thumbnails", "jpg"]) // embedded, and kept beside the song in case embedding fails // the video's thumbnail becomes the song's cover (album colours use it)
         .args(["--progress-template", "download:PROG %(progress._percent_str)s"])
         .args(["--print", "after_move:FILE %(filepath)s"])
         .arg("--ffmpeg-location").arg(&ff_dir)
@@ -190,6 +196,7 @@ pub async fn yt_download(app: AppHandle, id: String) -> Result<String, String> {
     });
     let cleanup_dir = out_dir.clone();
     let cleanup_tag = tag.clone();
+    let (found_dir, found_tag) = (out_dir.clone(), tag.clone());
 
     let app2 = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
@@ -211,10 +218,14 @@ pub async fn yt_download(app: AppHandle, id: String) -> Result<String, String> {
         }
         let errors = err_thread.join().unwrap_or_default();
         let status = ACTIVE.lock().unwrap().take().map(|mut c| c.wait());
-        let outcome = match (status, file) {
-            (Some(Ok(s)), Some(f)) if s.success() && Path::new(&f).exists() => { emit(1.0, "Done"); Ok(f) }
+        let cancelled = status.is_none() && !stalled.load(std::sync::atomic::Ordering::SeqCst);
+        // the song on disk is what counts (a cover-art error or a garbled printed path is not a failure)
+        let on_disk = (!cancelled).then(|| finished_flac(&found_dir, &found_tag)).flatten()
+            .or_else(|| file.filter(|f| Path::new(f).exists() && f.ends_with(".flac")).map(PathBuf::from));
+        let outcome = match on_disk {
+            Some(f) if !stalled.load(std::sync::atomic::Ordering::SeqCst) => { emit(1.0, "Done"); Ok(f.display().to_string()) }
             _ if stalled.load(std::sync::atomic::Ordering::SeqCst) => Err("The download stalled. Check your connection and try again.".into()),
-            (None, _) => Err("cancelled".into()),
+            _ if cancelled => Err("cancelled".into()),
             _ => Err(if errors.is_empty() { "The download didn't finish.".into() } else { friendly(&errors) }),
         };
         if outcome.is_err() {

@@ -4,7 +4,7 @@
 'use strict';
 (() => {
   const NEUTRAL = { warmth: 0, clarity: 0, punch: 0, width: 0.5, space: 0, gate: -90, lowcut: 0, eq_low: 0, eq_mid: 0, eq_mid_f: 1000, eq_high: 0, deess: 0,
-    comp: 0, comp_ratio: 4, comp_attack: 10, comp_release: 120, comp_makeup: 0, drive: 0, chorus: 0, delay_ms: 0, delay_fb: 0.35, delay_mix: 0.25 };
+    comp: 0, comp_ratio: 4, comp_attack: 10, comp_release: 120, comp_makeup: 0, drive: 0, chorus: 0, delay_ms: 0, delay_fb: 0.35, delay_mix: 0.25, delay_pong: 0, filter: 0, phaser: 0, flanger: 0, tremolo: 0, trem_hz: 4, autopan: 0, crush: 0, wobble: 0 };
   // Presets: each a whole, well-defined sound (everything not listed goes back to neutral).
   const PRESETS = {
     vocal: {
@@ -45,7 +45,24 @@
       'Lo-fi': { warmth: 0.4, clarity: -0.6, eq_high: -6, drive: 0.25, width: 0.4 },
     },
   };
+  // Effects: creative sounds offered on every kind of stem, after its own presets.
+  const FX_PRESETS = {
+    Underwater: { filter: -0.72, wobble: 0.3, space: 0.3 },
+    Vinyl: { crush: 0.14, wobble: 0.4, lowcut: 60, eq_high: -4, drive: 0.15 },
+    '8-bit': { crush: 0.7 },
+    Swirl: { phaser: 0.7, width: 0.65 },
+    Jet: { flanger: 0.75 },
+    Pulse: { tremolo: 0.85, trem_hz: 8 },
+    Spin: { autopan: 0.9, trem_hz: 0.5 },
+    'Ping-pong': { delay_ms: 380, delay_fb: 0.5, delay_mix: 0.35, delay_pong: 1 },
+    'Thin radio': { filter: 0.55, drive: 0.3, crush: 0.1, width: 0.2 },
+  };
+  for (const kind of Object.keys(PRESETS)) Object.assign(PRESETS[kind], FX_PRESETS);
   const PRESET_INFO = {
+    Underwater: 'Muffled and drifting, as if heard through water', Vinyl: 'Crackle-free old record: soft top, slow wobble',
+    '8-bit': 'Crunchy, like an old games console', Swirl: 'A slow, sweeping phaser', Jet: 'A flanger’s whoosh',
+    Pulse: 'The volume throbs in time', Spin: 'Drifts from ear to ear', 'Ping-pong': 'Echoes that bounce left and right',
+    'Thin radio': 'Small, bright and gritty, like a pocket radio',
     Clean: 'Natural and clear: tidied low end, gentle compression, a touch of room', Pop: 'Bright, upfront and polished, with a tempo echo',
     Bollywood: 'Bright, smooth and upfront, with a lush reverb and echo', Ballad: 'Soft and intimate, in a big gentle space',
     Radio: 'Forward, punchy and present: cuts through any mix', Rap: 'Tight, dry and upfront, every word clear',
@@ -98,9 +115,18 @@
     delay_ms: { label: 'Echo', hint: 'Echo time (Off at zero)', min: 0, max: 800, step: 10, val: r => r, raw: v => v, fmt: v => (v < 1 ? 'Off' : `${v} ms`) },
     delay_fb: { label: 'Feedback', hint: 'How many times the echo repeats', min: 0, max: 90, step: 1, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => `${Math.round(v * 100)}%` },
     delay_mix: pctC('Echo mix', 'How loud the echo is'),
+    delay_pong: { label: 'Ping-pong', hint: 'The echo bounces between left and right', min: 0, max: 1, step: 1, val: r => r, raw: v => (v > 0.5 ? 1 : 0), fmt: v => (v > 0.5 ? 'On' : 'Off') },
+    filter: { label: 'Filter', hint: 'Left muffles (low-pass), right thins (high-pass), centre is off: the DJ filter', min: -100, max: 100, step: 1, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => (Math.abs(v) < 0.01 ? 'Off' : v < 0 ? `Muffle ${Math.round(-v * 100)}` : `Thin ${Math.round(v * 100)}`) },
+    phaser: pctC('Phaser', 'A slow, swirling sweep'),
+    flanger: pctC('Flanger', 'A metallic jet-plane whoosh'),
+    tremolo: pctC('Tremolo', 'The volume pulses at the Rate below'),
+    autopan: pctC('Auto-pan', 'The sound drifts between left and right at the Rate below'),
+    trem_hz: { label: 'Rate', hint: 'How fast Tremolo and Auto-pan move', min: 0, max: 100, step: 1, val: r => Math.round(0.1 * Math.pow(160, r / 100) * 100) / 100, raw: v => Math.round((100 * Math.log(Math.max(0.1, v) / 0.1)) / Math.log(160)), fmt: v => `${v < 10 ? v.toFixed(2) : v.toFixed(1)} Hz` },
+    crush: pctC('Crush', 'Lo-fi grit: fewer bits and a lower sample rate'),
+    wobble: pctC('Wobble', 'Tape drift: the pitch wavers like a worn cassette'),
   };
   const TABS = [['Tone', ['lowcut', 'eq_low', 'eq_mid', 'eq_mid_f', 'eq_high', 'warmth', 'clarity']], ['Dynamics', ['punch', 'comp', 'comp_ratio', 'comp_attack', 'comp_release', 'comp_makeup', 'gate', 'deess']],
-    ['Character', ['drive', 'chorus', 'width']], ['Space', ['space', 'delay_ms', 'delay_fb', 'delay_mix']]];
+    ['Character', ['drive', 'chorus', 'width']], ['Effects', ['filter', 'phaser', 'flanger', 'crush', 'wobble', 'tremolo', 'autopan', 'trem_hz']], ['Space', ['space', 'delay_ms', 'delay_fb', 'delay_mix', 'delay_pong']]];
   const active = (fx, keys) => keys.some(k => Math.abs((fx[k] ?? NEUTRAL[k]) - NEUTRAL[k]) > 1e-3);
   let lastTab = 'Tone';
 
@@ -166,6 +192,22 @@
       el.querySelectorAll('.fx-tab').forEach(x => { x.classList.toggle('on', x === b); x.setAttribute('aria-selected', String(x === b)); });
       el.querySelectorAll('.fx-panel').forEach(pn => (pn.hidden = pn.dataset.panel !== lastTab));
     }));
+    // "In time with the song": set the echo time or the tremolo / auto-pan rate from the song's tempo
+    const inTime = (panel, label, key, notes, toValue) => {
+      const host = el.querySelector(`.fx-panel[data-panel="${panel}"]`); if (!host || !window.ContourGrid) return;
+      const rowEl = document.createElement('div'); rowEl.className = 'fx-sync-row'; rowEl.title = 'Uses the song’s detected tempo';
+      rowEl.innerHTML = `<span>${label}</span>` + notes.map(([name]) => `<button type="button" class="chip" data-n="${name}">${name}</button>`).join('');
+      rowEl.querySelectorAll('button').forEach(b => b.addEventListener('click', async () => {
+        const g = await ContourGrid.ensure(); if (!g) return;
+        const mult = notes.find(([name]) => name === b.dataset.n)[1];
+        setFx(t, { [key]: toValue(g.bpm, mult), ...(key === 'delay_ms' && (t.fx.delay_mix ?? 0) < 0.01 ? { delay_mix: 0.25 } : {}) });
+        sync(); markPresets();
+        status?.(`${label}: ${b.dataset.n} note at ${Math.round(g.bpm)} BPM`);
+      }));
+      host.append(rowEl);
+    };
+    inTime('Space', 'Echo in time', 'delay_ms', [['1/4', 1], ['1/8', 0.5], ['1/8 dotted', 0.75], ['1/16', 0.25]], (bpm, m) => Math.min(1000, Math.round((60000 / bpm) * m * 10) / 10));
+    inTime('Effects', 'Rate in time', 'trem_hz', [['Bar', 0.25], ['1/4', 1], ['1/8', 2], ['1/16', 4]], (bpm, m) => Math.round((bpm / 60) * m * 100) / 100);
     // presets: hover to hear, click to keep
     let before = null;
     el.querySelectorAll('.chip[data-p]').forEach(c => {
@@ -240,7 +282,7 @@
     const ms = Math.round(160 + 120 * Math.min(1, Math.abs(to - from) / 260)); // shorter trips take less time
     el.style.overflow = 'hidden';
     const a = el.animate([frame(from, running ? 1 : open ? 0 : 1), frame(to, open ? 1 : 0)],
-      { duration: ms, easing: open ? 'cubic-bezier(.2,.9,.25,1)' : 'cubic-bezier(.4,0,.6,1)', fill: 'forwards' });
+      { duration: ms, easing: open ? 'cubic-bezier(.16,1,.3,1)' : 'cubic-bezier(.4,0,.2,1)', fill: 'forwards' });
     el._anim = a;
     a.onfinish = () => {
       if (el._anim !== a) return;
@@ -309,6 +351,7 @@
   const REC = { on: false };
   async function startRecording() {
     if (!S.source || REC.on || S.busy) return;
+    if ((S.rate || 1) !== 1) { toast('Set the speed back to 100% to record, so the take lines up with the song.'); return; }
     const ctx = audioContext();
     try {
       const saved = (() => { try { return JSON.parse(localStorage.getItem('contour.choices.v1') || '{}')['sing-mic']; } catch { return null; } })();

@@ -404,7 +404,7 @@ document.querySelectorAll('#quality-seg button').forEach(b => (b.onclick = () =>
 document.querySelectorAll('.tile').forEach(b => (b.onclick = () => { S.goal = b.dataset.goal; setRadio('.tiles', 'goal', S.goal); settingsChanged(); }));
 ['lead-backing', 'dereverb'].forEach(id => ($(id).onchange = settingsChanged));
 ['format', 'rate', 'protect'].forEach(id => ($(id).onchange = savePrefs));
-$('device').onchange = () => { savePrefs(); refreshNeeds(); };
+$('device').onchange = () => { savePrefs(); refreshNeeds(); if (S.source && !S.busy) { const snap = workflowSnapshot(); Promise.resolve(invoke('prewarm', { request: snap.request, device: snap.device })).catch(() => {}); } };
 $('region-sep').onchange = refreshNeeds;
 $('simple-flagship').onchange = () => { savePrefs(); refreshNeeds(); };
 // Export drawer on narrower windows
@@ -418,6 +418,7 @@ async function loadPath(path) {
   if (!await ContourProduct.canReplace('import another song')) return;
   const resume = S.playing;
   stop();
+  if ((S.rate || 1) !== 1 || (S.key || 0) !== 0) setSpeedKey(1, 0); // a new song starts at its own speed and key
   busyStart('Reading the song');
   try {
     const info = await invoke('load_audio', { path });
@@ -428,7 +429,7 @@ async function loadPath(path) {
     S.nullTest = false; $('null').setAttribute('aria-pressed', 'false');
     S.zoom = 0; S.viewStart = 0; S.pos = 0;
     S.tracks = [makeTrack({ id: 'original', label: 'Original', kind: 'mix', leaf: true, peaks: info.peaks })];
-    $('now-name').textContent = info.name;
+    $('now-name').textContent = songLabel(info.name);
     $('now-name').title = info.path;
     $('now-meta').textContent = `${fmt(info.duration)}   ${(info.rate / 1000).toFixed(1)} kHz   ${info.channels === 1 ? 'mono' : info.channels === 2 ? 'stereo' : info.channels + ' channels'}`;
     $('drop').classList.add('loaded');
@@ -439,6 +440,8 @@ async function loadPath(path) {
   renderAll();
     S.savedMix = mixFingerprint(); ContourProduct.session(true,true);
     status('Ready to separate');
+    // load the model in the background now, so Separate starts without waiting for the GPU to compile it
+    { const snap = workflowSnapshot(); Promise.resolve(invoke('prewarm', { request: snap.request, device: snap.device })).catch(() => {}); }
   } catch (e) {
     taskFailed('Import', e, () => loadPath(path));
     if (resume) play();
@@ -944,6 +947,11 @@ function drawWave(c, t, start, span, alpha, normalize = false) {
   if(c.width!==width)c.width=width;if(c.height!==height)c.height=height;
   const g=c.getContext('2d');g.setTransform(1,0,0,1,0,0);g.clearRect(0,0,width,height);
   if(cached && cached.key===key && cached.p===p && cached.q===q){g.drawImage(cached.image,0,0);return;}
+  // while the zoom or scroll glides, stretch the last full-quality drawing (cheap); one exact redraw follows when it settles
+  if(S.gliding && cached && cached.full && cached.p===p && cached.width===width && cached.height===height && cached.span>0 && !S.clipDrag){
+    const sx=((start-cached.start)/cached.span)*width, sw=(span/cached.span)*width;
+    g.imageSmoothingEnabled=true; g.drawImage(cached.image,sx,0,sw,height,0,0,width,height); return;
+  }
   ContourPerf.wavePaints++;g.setTransform(dpr,0,0,dpr,0,0);
   const d = duration() || 1, W = r.width, H = r.height, mid = H / 2;
   const a0 = (start / d) * p.length, a1 = ((start + span) / d) * p.length;
@@ -953,7 +961,7 @@ function drawWave(c, t, start, span, alpha, normalize = false) {
     if (clipped) { // map this column through the lane's clips: gaps are silent, clips read their source range
       const T0 = start + (span * x) / W, T1 = start + (span * (x + 1)) / W, cl = clipAt(t, (T0 + T1) / 2);
       if (!cl) { peakCol.push(0); coreCol.push(0); continue; }
-      const s0 = cl.src0 + (Math.max(T0, cl.pos) - cl.pos), s1 = cl.src0 + (Math.min(T1, clipEnd(cl)) - cl.pos);
+      const s0 = cl.src0 + (Math.max(T0, cl.pos) - cl.pos) * (cl.rate || 1), s1 = cl.src0 + (Math.min(T1, clipEnd(cl)) - cl.pos) * (cl.rate || 1);
       i0 = Math.floor((s0 / d) * p.length); i1 = Math.max(i0 + 1, Math.floor((s1 / d) * p.length)); mul = clipFade(cl, (T0 + T1) / 2);
     }
     let v = 0, s = 0, n = 0;
@@ -984,7 +992,7 @@ function drawWave(c, t, start, span, alpha, normalize = false) {
     const x0 = ((S.region[0] - start) / span) * W, x1 = ((S.region[1] - start) / span) * W;
     g.globalAlpha = 0.08; g.fillStyle = ACCENT; g.fillRect(x0, 0, x1 - x0, H);
   }
-  const image=cached?.image || document.createElement('canvas'); image.width=width;image.height=height;image.getContext('2d').drawImage(c,0,0);waveCache.set(c,{key,p,q,image});
+  const image=cached?.image || document.createElement('canvas'); image.width=width;image.height=height;image.getContext('2d').drawImage(c,0,0);waveCache.set(c,{key,p,q,image,start,span,width,height,full:true});
 }
 function drawStudio() {
   timelineGeometry=null;
@@ -1022,6 +1030,7 @@ function drawRuler(start, span) {
     g.fillRect(Math.round(x), H - 6, 1, 6);
     g.fillText(step < 1 ? s.toFixed(step < 0.5 ? 2 : 1) : fmt(s), x + 4, 14);
   }
+  window.ContourGrid?.drawGrid(g, start, span, W, H); // bar numbers, once the song's beat grid is known
 }
 let timelineGeometry=null;
 function timelineRect(){
@@ -1066,24 +1075,29 @@ function placePlayhead(){
   c.addEventListener('dblclick', () => { S.region = null; if (S.playing && S.loop) restart(); drawStudio(); ContourProduct.changed(); });
 })();
 // Smooth zoom and scroll: targets that the view glides toward, anchored where you point.
-const VIEW = { zoom: null, start: null, anchor: 0, frac: 0, raf: 0 };
+const VIEW = { zoom: null, start: null, anchor: 0, frac: 0, raf: 0, last: 0 };
+// How far the view closes on its target each frame, from real elapsed time: the glide takes the same
+// time at 60, 120 or 144 Hz (a fixed per-frame step ran twice as fast on a fast display).
+const viewEase = now => { const dt = VIEW.last ? Math.min(64, now - VIEW.last) : 16.7; VIEW.last = now; return 1 - Math.exp(-dt / 52); };
 const calmView = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-function viewLoop() {
+function viewLoop(now = performance.now()) {
   VIEW.raf = 0;
-  if (!duration()) return;
+  if (!duration()) { VIEW.last = 0; return; }
   let moving = false;
+  const k = viewEase(now);
   if (VIEW.zoom !== null) {
     const d = VIEW.zoom - S.zoom;
-    if (Math.abs(d) < 0.004 || calmView()) { S.zoom = VIEW.zoom; VIEW.zoom = null; } else { S.zoom += d * 0.28; moving = true; }
+    if (Math.abs(d) < 0.004 || calmView()) { S.zoom = VIEW.zoom; VIEW.zoom = null; } else { S.zoom += d * k; moving = true; }
     S.viewStart = VIEW.anchor - VIEW.frac * viewSpan(); // the point under the mouse stays put
     if (VIEW.start !== null) VIEW.start = S.viewStart;
   } else if (VIEW.start !== null) {
     const d = VIEW.start - S.viewStart;
-    if (Math.abs(d) < viewSpan() * 0.0005 || calmView()) { S.viewStart = VIEW.start; VIEW.start = null; } else { S.viewStart += d * 0.3; moving = true; }
+    if (Math.abs(d) < viewSpan() * 0.0005 || calmView()) { S.viewStart = VIEW.start; VIEW.start = null; } else { S.viewStart += d * k; moving = true; }
   }
   S.viewStart = viewStart();
+  S.gliding = moving; // waveforms stretch their last drawing while gliding; the final frame redraws exactly
   drawStudio();
-  if (moving) VIEW.raf = requestAnimationFrame(viewLoop);
+  if (moving) VIEW.raf = requestAnimationFrame(viewLoop); else VIEW.last = 0;
 }
 // ── one-click mastering: a finishing chain on the whole mix ──
 const MASTERING = {
@@ -1106,6 +1120,53 @@ function applyMastering() {
 }
 function setMastering(key) { S.mastering = MASTERING[key] !== undefined ? key : 'off'; applyMastering(); ContourProduct.changed(); }
 function masterPayload() { const fx = masterFxOf(S.mastering); return fx ? { master: fx, master_gain_db: MASTERING[S.mastering].gain || 0 } : {}; }
+// ── speed and key: stems play at S.rate; one Signalsmith Stretch shifter on the master corrects the
+// pitch (−12·log2(rate)) and adds the key. At normal settings it's bypassed (no delay, no processing).
+S.rate ??= 1; S.key ??= 0;
+const speedNeutral = () => Math.abs((S.rate || 1) - 1) < 1e-4 && Math.abs(S.key || 0) < 1e-3;
+let shiftLoading = null;
+function loadStretchLib() {
+  if (window.SignalsmithStretch) return Promise.resolve();
+  return (shiftLoading ??= new Promise((res, rej) => {
+    const sc = document.createElement('script'); sc.src = 'vendor/SignalsmithStretch.js';
+    sc.onload = () => res(); sc.onerror = () => rej(new Error('Speed and key are unavailable (the stretch library failed to load)'));
+    document.head.append(sc);
+  }));
+}
+async function syncShifter() {
+  if (!S.ctx || !S.limiter || !S.masterTrim) return; // the chain is built on first play
+  const want = !speedNeutral();
+  if (want && !S.shift) {
+    try {
+      await loadStretchLib();
+      SignalsmithStretch.moduleUrl = 'vendor/SignalsmithStretch.js'; // load the worklet from the app, not a blob
+      S.shift = await SignalsmithStretch(S.ctx, { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' });
+      S.shiftLat = await S.shift.latency();
+    } catch (e) { toast(String(e.message || e)); return; }
+  }
+  if (!S.shift) return;
+  if (want) {
+    if (!S.shiftOn) {
+      S.masterTrim.disconnect(); S.masterTrim.connect(S.shift); S.shift.connect(S.limiter);
+      S.shift.start(); S.shiftOn = true;
+    }
+    S.shift.schedule({ active: true, semitones: (S.key || 0) - 12 * Math.log2(S.rate || 1) });
+  } else if (S.shiftOn) {
+    S.shift.stop(); try { S.shift.disconnect(); } catch { /* not connected */ }
+    S.masterTrim.disconnect(); S.masterTrim.connect(S.limiter); S.shiftOn = false;
+  }
+}
+let speedRestart = 0;
+function setSpeedKey(rate, key) {
+  const r = clamp(+rate || 1, 0.5, 1.5), k = clamp(Math.round(+key || 0), -12, 12);
+  const rateChanged = Math.abs(r - (S.rate || 1)) > 1e-4, wasNeutral = speedNeutral();
+  S.rate = r; S.key = k;
+  window.ContourSpeed?.sync();
+  // a new rate re-times every scheduled source: restart in place (debounced while dragging)
+  if (S.playing && (rateChanged || wasNeutral !== speedNeutral())) { clearTimeout(speedRestart); speedRestart = setTimeout(() => { syncShifter().then(() => { if (S.playing) restart(); }); }, 140); }
+  else syncShifter();
+  ContourProduct.changed?.();
+}
 function setZoom(z, anchorTime) {
   if (!duration()) return;
   const target = clamp(z, 0, ZOOMS.length - 1);
@@ -1152,7 +1213,7 @@ const yToGain = (y, H) => {
 const dbText = g => (g <= 0 ? '−∞ dB' : `${(20 * Math.log10(g)).toFixed(1).replace('-', '−')} dB`);
 // ── automation: a lane's curve can control Volume (as before), Pan, or any Sound control ──
 // Non-volume curves store 0…1 along the control's own slider range (so a curve feels like the slider).
-const AUTO_KEYS = ['volume', 'pan', 'space', 'warmth', 'clarity', 'eq_low', 'eq_mid', 'eq_high', 'lowcut', 'comp', 'deess', 'drive', 'chorus', 'width', 'delay_mix'];
+const AUTO_KEYS = ['volume', 'pan', 'space', 'warmth', 'clarity', 'eq_low', 'eq_mid', 'eq_high', 'lowcut', 'comp', 'deess', 'drive', 'chorus', 'width', 'delay_mix', 'filter', 'phaser', 'flanger', 'crush', 'wobble', 'tremolo', 'autopan'];
 const PAN_SPEC = { label: 'Pan', min: -100, max: 100, val: r => r / 100, raw: v => Math.round(v * 100), fmt: v => (Math.abs(v) < 0.005 ? 'Centre' : `${Math.round(Math.abs(v) * 100)}% ${v < 0 ? 'left' : 'right'}`) };
 function autoSpec(k) {
   if (k === 'volume') return null;
@@ -1293,8 +1354,8 @@ function scheduleEnv(t, when, from) {
   p.setValueAtTime(envAt(env, pos), at);
   for (let pass = 0; pass < 200; pass++) {
     const end = looping ? b : duration();
-    for (const q of env) if (q.t > pos && q.t < end) p.linearRampToValueAtTime(q.g, at + (q.t - pos));
-    const tEnd = at + Math.max(0, end - pos);
+    for (const q of env) if (q.t > pos && q.t < end) p.linearRampToValueAtTime(q.g, at + (q.t - pos) / (S.rate || 1));
+    const tEnd = at + Math.max(0, end - pos) / (S.rate || 1);
     p.linearRampToValueAtTime(envAt(env, end), tEnd);
     if (!looping || b - a < 0.02 || tEnd - when > 1800) break;
     pos = a; at = tEnd;
@@ -1519,14 +1580,14 @@ function requestVisuals(){if(visualFrame)return;visualFrame=requestAnimationFram
 const loopBounds = () => S.region || [0, duration()];
 function currentPos() {
   if (!S.playing) return S.pos;
-  let p = S.offset + Math.max(0, S.ctx.currentTime - S.started);
+  let p = S.offset + Math.max(0, S.ctx.currentTime - S.started - (S.shiftOn ? S.shiftLat || 0 : 0)) * (S.rate || 1);
   if (S.loop) { const [a, b] = loopBounds(); if (p > b && b - a > 0.01) p = a + ((p - a) % (b - a)); }
   return Math.min(duration(), p);
 }
 /** Song position at a context time (follows loops). */
 function posAt(ctxTime) {
   if (!S.playing) return S.pos;
-  let p = S.offset + Math.max(0, ctxTime - S.started);
+  let p = S.offset + Math.max(0, ctxTime - S.started - (S.shiftOn ? S.shiftLat || 0 : 0)) * (S.rate || 1);
   if (S.loop) { const [a, b] = loopBounds(); if (p > b && b - a > 0.01) p = a + ((p - a) % (b - a)); }
   return Math.min(duration(), p);
 }
@@ -1536,6 +1597,8 @@ const FADE = 0.004; // de-click time constant (~15 ms to silence): inaudible as 
  * released. `at` (context time) lets a restart crossfade: the old audio fades out exactly as the new
  * audio fades in, so seeks and edits during playback have no gap.
  */
+/** End a stem's effects processor for good (a disconnected worklet would otherwise run forever). */
+function disposeFx(node) { if (!node) return; try { node.port.postMessage({ dispose: true }); } catch { /* gone */ } try { node.disconnect(); } catch { /* gone */ } }
 function stop(reset = false, at = null) {
   S.playRequest=(S.playRequest||0)+1;S.starting=false;
   const now = S.ctx ? S.ctx.currentTime : 0, from = Math.max(now, at ?? now);
@@ -1547,7 +1610,7 @@ function stop(reset = false, at = null) {
   for (const n of nodes) { try { n.onended = null; n.stop(from + FADE * 6); } catch { /* already stopped */ } }
   if (nodes.length || chains.length) setTimeout(() => {
     for (const n of nodes) { try { n.disconnect(); } catch { /* gone */ } }
-    for (const ch of chains) for (const x of ch) { try { x?.disconnect(); } catch { /* gone */ } }
+    for (const ch of chains) { disposeFx(ch[1]); for (const x of ch) { try { x?.disconnect(); } catch { /* gone */ } } }
   }, Math.max(0, (from - now + FADE * 6) * 1000) + 80);
   S.nodes = [];
   for (const t of S.tracks) { t.envNode = t.fxNode = t.send = t.gain = t.panner = t.analyser = null; t.level = 0; }
@@ -1583,7 +1646,7 @@ function startTrack(t, when, offset) {
   if (looping) {
     scheduleClips(t, when, offset, b);
     // a lane joining mid-loop also gets the passes already scheduled for the others
-    for (let w = when + (b - offset); S.loopNext && w < S.loopNext - 1e-3; w += b - a) scheduleClips(t, w, a, b);
+    for (let w = when + (b - offset) / (S.rate || 1); S.loopNext && w < S.loopNext - 1e-3; w += (b - a) / (S.rate || 1)) scheduleClips(t, w, a, b);
   } else scheduleClips(t, when, offset, duration());
   t.sourceNode = null;
 }
@@ -1616,6 +1679,7 @@ async function play(opts = {}) {
       S.masterTrim = S.ctx.createGain();
       S.master.connect(S.masterFx).connect(S.masterTrim).connect(S.limiter).connect(S.ctx.destination);
       applyMastering();
+      syncShifter();
       S.reverbIn = S.ctx.createGain();
       S.reverb = new AudioWorkletNode(S.ctx, 'contour-reverb', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2] });
       S.reverbIn.connect(S.reverb).connect(S.master);
@@ -1628,7 +1692,7 @@ async function play(opts = {}) {
     S.loopNext = 0;
     for (const t of S.tracks) if (t.buffer) startTrack(t, when, S.pos);
     clearInterval(S.loopTimer);
-    if (S.loop) { S.loopNext = when + (loopBounds()[1] - S.pos); S.loopTimer = setInterval(loopSchedule, 200); loopSchedule(); }
+    if (S.loop) { S.loopNext = when + (loopBounds()[1] - S.pos) / (S.rate || 1); S.loopTimer = setInterval(loopSchedule, 200); loopSchedule(); }
     S.started = when;
     S.offset = S.pos;
     S.playing = true;
@@ -1673,7 +1737,11 @@ function frame() {
   mm.fillStyle = ml > 0.95 ? '#e0846f' : ACCENT; mm.fillRect(0, 4, 80 * ml, 2);
   if (S.mode === 'studio' && S.playing && S.zoom > 0.01) {
     const start = viewStart(), span = viewSpan();
-    if (p > start + span * 0.92 || p < start) { S.viewStart = p - span * 0.08; drawStudio(); }
+    // turning the page: the view glides to the playhead instead of jumping
+    if ((p > start + span * 0.92 || p < start) && VIEW.zoom === null) {
+      VIEW.start = clamp(p - span * 0.08, 0, Math.max(0, duration() - span));
+      if (!VIEW.raf) VIEW.raf = requestAnimationFrame(viewLoop);
+    }
   }
   placePlayhead();
   placeShades(p);
@@ -1777,7 +1845,7 @@ async function runExport(ids, dir, format, rate, protect, range) {
     if ($('apply-curves')?.checked) for (const t of S.tracks) if (t.env.length && ids.includes(t.id)) envelopes[t.id] = t.env.map(p => [p.t, p.g]);
     const auto = {};
     if ($('apply-curves')?.checked) for (const t of S.tracks) if (ids.includes(t.id)) { const a = autoPayload(t); delete a.pan; if (Object.keys(a).length) auto[t.id] = a; }
-    const files = await invoke('export', { ids, dir, format, rate, protect, start: range ? range[0] : null, end: range ? range[1] : null, envelopes, auto, clips: allClipPayloads(ids), labels: Object.fromEntries(S.tracks.map(t => [t.id, t.label])), fx: Object.fromEntries(S.tracks.map(t => [t.id, { ...t.fx, ...(t.fxBase || {}) }])) });
+    const files = await invoke('export', { ids, dir, format, rate, protect, start: range ? range[0] : null, end: range ? range[1] : null, envelopes, auto, speed: S.rate || 1, semitones: S.key || 0, clips: allClipPayloads(ids), labels: Object.fromEntries(S.tracks.map(t => [t.id, t.label])), fx: Object.fromEntries(S.tracks.map(t => [t.id, { ...t.fx, ...(t.fxBase || {}) }])) });
     S.lastExport = files[0];
     $('reveal').hidden = $('simple-reveal').hidden = false;
     status(`Saved ${files.length} file${files.length > 1 ? 's' : ''}`);
@@ -1809,7 +1877,7 @@ $('bounce').onclick = async () => {
   try {
     const file = await invoke('export_mix', {
       parts, name: 'Mix', dir, format: $('format').value, rate: $('rate').value ? +$('rate').value : null,
-      protect: $('protect').checked, start: range[0], end: range[1], ...masterPayload(),
+      protect: $('protect').checked, start: range[0], end: range[1], ...masterPayload(), speed: S.rate || 1, semitones: S.key || 0,
     });
     S.lastExport = file;
     $('reveal').hidden = false;
@@ -1870,7 +1938,7 @@ function projectState() {
     version: 2, sessionKind: S.kind === 'rendered-mashup' ? 'mashup' : S.kind, mashup: S.kind === 'mashup' ? { settings: { ...(MASH.result?.settings || MASH.settings) }, a: MASH.result?.a, b: MASH.result?.b, plan: MASH.result?.plan, rendered: true } : S.mashProvenance || null, exportOptions:{format:$('format').value,rate:$('rate').value,protect:$('protect').checked,applyCurves:$('apply-curves').checked,rangeOnly:$('range-only').checked}, mode: S.kind === 'mashup' ? 'studio' : S.mode, goal: S.goal, quality: S.quality, instruments: S.instruments,
     lead: $('lead-backing').checked, dereverb: $('dereverb').checked,
     tracks: S.tracks.map(t => ({ id: t.id, label: t.label, kind: t.kind, leaf: t.leaf, mute: t.mute, solo: t.solo, vol: t.vol, pan: t.pan, env: t.env.map(p => [p.t, p.g]), clips: clipsEdited(t) ? t.clips.map(c => ({ ...c })) : null, height: t.height || null, fx: { ...t.fx }, exportSelected:t.exportSelected ?? t.leaf })), xfade: S.xfade, lyrics: (typeof LY !== 'undefined' && LY.data) ? { language: LY.data.language, lines: LY.data.lines } : null,
-    region: S.region, loop: S.loop, zoom: S.zoom, viewStart: S.viewStart, mastering: S.mastering, collapsed: [...S.collapsed], separated: S.separated,
+    region: S.region, loop: S.loop, zoom: S.zoom, viewStart: S.viewStart, mastering: S.mastering, speed: S.rate || 1, key: S.key || 0, collapsed: [...S.collapsed], separated: S.separated,
   };
 }
 async function saveProject(saveAs = false) {
@@ -1917,13 +1985,13 @@ async function openProject(path) {
     S.xfade = typeof ui.xfade === 'number' ? ui.xfade : 30;
     if (typeof LY !== 'undefined') { LY.data = ui.lyrics ? { ...ui.lyrics, for: res.source.path } : null; }
     S.separated = res.stems.length > 0;
-    S.region = ui.region || null; S.loop = !!ui.loop; S.zoom = ui.zoom || 0; S.viewStart = ui.viewStart || 0; S.mastering = ui.mastering || 'off'; applyMastering();
+    S.region = ui.region || null; S.loop = !!ui.loop; S.zoom = ui.zoom || 0; S.viewStart = ui.viewStart || 0; S.mastering = ui.mastering || 'off'; applyMastering(); setSpeedKey(ui.speed || 1, ui.key || 0);
     S.collapsed = new Set(ui.collapsed || []);
     $('loop').setAttribute('aria-pressed', String(S.loop));
     if (ui.goal) { S.goal = ui.goal; setRadio('.tiles', 'goal', S.goal); }
     if (ui.quality) { S.quality = ui.quality; setRadio('#quality-seg', 'quality', S.quality); }
     if (ui.instruments) { S.instruments = ui.instruments; setRadio('#stems-seg', 'stems', S.instruments); }
-    $('now-name').textContent = res.source.name;
+    $('now-name').textContent = songLabel(res.source.name);
     $('now-name').title = path;
     $('now-meta').textContent = `${fmt(res.source.duration)}   ${(res.source.rate / 1000).toFixed(1)} kHz   project`;
     $('drop').classList.add('loaded');
@@ -2171,7 +2239,7 @@ async function mashApply(res,initial=false) {
     const old=prev.get('vocals'),when=S.ctx.currentTime+.025;
     if(old?.gain){old.gain.gain.cancelScheduledValues(S.ctx.currentTime);old.gain.gain.setTargetAtTime(0,S.ctx.currentTime,.008);}
     const source=old?.sourceNode;
-    setTimeout(()=>{try{source?.stop();source?.disconnect();}catch{}old?.gain?.disconnect();old?.panner?.disconnect();old?.envNode?.disconnect();S.nodes=S.nodes.filter(n=>n!==source);},55);
+    setTimeout(()=>{try{source?.stop();source?.disconnect();}catch{}old?.gain?.disconnect();old?.panner?.disconnect();old?.envNode?.disconnect();disposeFx(old?.fxNode);try{old?.send?.disconnect();}catch{}S.nodes=S.nodes.filter(n=>n!==source);},55);
     if(vocal?.buffer){startTrack(vocal,when,pos+.025);vocal.gain.gain.setValueAtTime(0,when);vocal.gain.gain.linearRampToValueAtTime(gainFor(vocal),when+.02);}
   }
   if(initial)resetSessionView('mashup');
@@ -2311,7 +2379,7 @@ ContourProduct.init();
 (async () => {
   const info = await invoke('app_info');
   S.devices = info.devices;
-  const names = { auto: 'Automatic', cpu: `CPU, ${info.threads} threads`, cuda: 'NVIDIA CUDA', directml: 'DirectML (any GPU)', coreml: 'Apple CoreML' };
+  const names = { auto: 'Automatic (GPU first)', cpu: `CPU, ${info.threads} threads`, cuda: 'NVIDIA CUDA', directml: 'DirectML (any GPU)', coreml: 'Apple CoreML' };
   $('device').innerHTML = info.devices.map(d => `<option value="${d}">${names[d] || d}</option>`).join('');
   $('models-dir').textContent = info.models_dir;
   S.quality = prefs.quality || 'balanced';

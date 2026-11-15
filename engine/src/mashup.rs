@@ -105,9 +105,23 @@ pub fn render(vocals: &Stereo, va: &SongAnalysis, ma: &SongAnalysis, music_len: 
     (v, plan)
 }
 
-/// Render the vocal of song A — and optionally A's instrumental, through exactly the same time map and
-/// key shift — into song B's timeline. The instrumental is levelled to `music_rms` (B's music), with
-/// formants left alone (instruments).
+/// The time-warped (not yet levelled or placed) vocal and music of the last render. The warp is
+/// nearly all of a re-render's cost and depends only on the beat map and the key shift, so nudging
+/// the timing or changing the level reuses it and comes back at once.
+#[derive(Default)]
+pub struct WarpCache {
+    key: Option<(u64, u64, Vec<(usize, usize)>, i32)>,
+    vocal: Stereo,
+    music: Option<Stereo>,
+}
+
+impl WarpCache {
+    pub fn clear(&mut self) {
+        *self = WarpCache::default();
+    }
+}
+
+/// [`render_with_music`] with a throwaway cache.
 pub fn render_with_music(
     vocals: &Stereo,
     music_a: Option<&Stereo>,
@@ -116,6 +130,23 @@ pub fn render_with_music(
     ma: &SongAnalysis,
     music_len: usize,
     s: &MashupSettings,
+) -> (Stereo, Option<Stereo>, MashupPlan) {
+    render_cached(vocals, music_a, music_rms, va, ma, music_len, s, &mut WarpCache::default())
+}
+
+/// Render the vocal of song A — and optionally A's instrumental, through exactly the same time map and
+/// key shift — into song B's timeline. The instrumental is levelled to `music_rms` (B's music), with
+/// formants left alone (instruments).
+#[allow(clippy::too_many_arguments)]
+pub fn render_cached(
+    vocals: &Stereo,
+    music_a: Option<&Stereo>,
+    music_rms: f32,
+    va: &SongAnalysis,
+    ma: &SongAnalysis,
+    music_len: usize,
+    s: &MashupSettings,
+    cache: &mut WarpCache,
 ) -> (Stereo, Option<Stereo>, MashupPlan) {
     let sr = SR as f64;
     let n_in = vocals[0].len();
@@ -208,10 +239,22 @@ pub fn render_with_music(
 
     let (auto_semis, fit) = auto_shift(va, ma);
     let semis = s.semitones.unwrap_or(auto_semis).clamp(-12, 12);
-    let warped = stretch::warp(vocals, &frames, semis as f32);
+    // The vocal and A's music go through the stretcher side by side (each is single-threaded), and
+    // the result is kept: the same beat map and key shift next time skips the stretcher entirely.
+    let key = (stretch::fingerprint(vocals), music_a.map(stretch::fingerprint).unwrap_or(0), frames.clone(), semis);
+    if cache.key.as_ref() != Some(&key) {
+        cache.clear();
+        let (vocal, music) = std::thread::scope(|sc| {
+            let music = music_a.map(|a| sc.spawn(|| stretch::warp_with(a, &frames, semis as f32, false)));
+            let vocal = stretch::warp(vocals, &frames, semis as f32);
+            (vocal, music.map(|m| m.join().expect("stretch worker")))
+        });
+        *cache = WarpCache { key: Some(key), vocal, music };
+    }
+    let warped = &cache.vocal;
 
     // Level: match the music's own singer, then the user's adjustment.
-    let auto_gain = if ma.vocal_rms > 1e-5 { (ma.vocal_rms / rms_active(&warped).max(1e-6)).clamp(0.25, 4.0) } else { 1.0 };
+    let auto_gain = if ma.vocal_rms > 1e-5 { (ma.vocal_rms / rms_active(warped).max(1e-6)).clamp(0.25, 4.0) } else { 1.0 };
     let gain = auto_gain * 10f32.powf(s.vocal_gain_db as f32 / 20.0);
 
     // Place into the music's timeline with short fades at the edges.
@@ -232,11 +275,10 @@ pub fn render_with_music(
         }
         out
     };
-    let out = place(&warped, gain);
-    let music_out = music_a.map(|a| {
-        let w = stretch::warp_with(a, &frames, semis as f32, false);
-        let g = if music_rms > 1e-5 { (music_rms / rms_active(&w).max(1e-6)).clamp(0.25, 4.0) } else { 1.0 };
-        place(&w, g)
+    let out = place(warped, gain);
+    let music_out = cache.music.as_ref().map(|w| {
+        let g = if music_rms > 1e-5 { (music_rms / rms_active(w).max(1e-6)).clamp(0.25, 4.0) } else { 1.0 };
+        place(w, g)
     });
     let shifted_tonic = va.key as i32 + semis;
     let plan = MashupPlan {
@@ -298,6 +340,7 @@ mod tests {
                 inst[s + j] = (1.0 - j as f32 / 300.0) * (2.0 * std::f32::consts::PI * 700.0 * j as f32 / 44100.0).sin();
             }
         }
+        let (v_copy, inst_copy) = (v.clone(), inst.clone());
         let (out, music, plan) = render_with_music(&[v.clone(), v], Some(&[inst.clone(), inst]), 0.1, &va, &ma, n, &MashupSettings::default());
         let music = music.expect("instrumental rendered");
         let mpeak = music[0].iter().cloned().fold(0f32, |m, x| m.max(x.abs()));
@@ -313,6 +356,26 @@ mod tests {
         }
         assert_eq!(plan.tempo_factor, 1.0);
         assert!(plan.locked_beats > 10);
+        // A level change and a timing nudge reuse the warp: same audio as from scratch, much sooner.
+        let stereo = |x: &Vec<f32>| -> Stereo { [x.clone(), x.clone()] };
+        let (vs, is) = (stereo(&v_copy), stereo(&inst_copy));
+        let mut cache = WarpCache::default();
+        let t = std::time::Instant::now();
+        let (first, _, _) = render_cached(&vs, Some(&is), 0.1, &va, &ma, n, &MashupSettings::default(), &mut cache);
+        let cold = t.elapsed();
+        assert!(first[0] == out[0], "a cached render matches an uncached one");
+        let tweaked = MashupSettings { nudge_ms: 40.0, vocal_gain_db: -3.0, ..MashupSettings::default() };
+        let t = std::time::Instant::now();
+        let (warm_out, warm_music, _) = render_cached(&vs, Some(&is), 0.1, &va, &ma, n, &tweaked, &mut cache);
+        let warm = t.elapsed();
+        let (fresh, fresh_music, _) = render_with_music(&vs, Some(&is), 0.1, &va, &ma, n, &tweaked);
+        assert!(warm_out[0] == fresh[0] && warm_music.unwrap()[0] == fresh_music.unwrap()[0]);
+        assert!(warm < cold / 2, "re-render took {warm:?}, the first {cold:?}");
+        // a key change is a different warp
+        let shifted = MashupSettings { semitones: Some(2), ..MashupSettings::default() };
+        let (a2, _, _) = render_cached(&vs, Some(&is), 0.1, &va, &ma, n, &shifted, &mut cache);
+        let (b2, _, _) = render_with_music(&vs, Some(&is), 0.1, &va, &ma, n, &shifted);
+        assert!(a2[0] == b2[0]);
         // every click should now fall on a 124 BPM beat, starting at the music's vocal entry
         let mut clicks = vec![];
         let mut i = 0;

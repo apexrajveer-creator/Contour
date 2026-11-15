@@ -10,6 +10,7 @@ const HELP: &str = "contour-cli — on-device stem separation
 
 USAGE:
   contour-cli separate <files or folders...> [options]
+  contour-cli bench <dataset-dir> -o <run-dir> [options]   research: separate every track, save raw estimates and timings (score with research/evaluate.py)
   contour-cli eval <dataset-dir> [options]      SDR benchmark (MUSDB-style folders: mixture.wav, vocals.wav, drums.wav, bass.wav, other.wav)
   contour-cli models [list | download <id|all>]
 
@@ -23,7 +24,9 @@ OPTIONS:
       --rate <r>            original | 44100 | 48000 | 96000  (default: original)
       --device <d>          auto | cpu | cuda | directml | coreml
       --models <dir>        model folder (default: $CONTOUR_MODELS or ~/.cache/contour/models)
-      --recipe <json>       override the quality recipe (research)
+      --recipe <json|@file> override the quality recipe (research; @file reads JSON from a file)
+      --tag <name>          bench: a name for this run (default: the quality)
+      --limit <n>           bench: only the first n tracks
 ";
 
 struct Opts {
@@ -34,6 +37,8 @@ struct Opts {
     rate: Option<u32>,
     device: Device,
     models: PathBuf,
+    tag: Option<String>,
+    limit: Option<usize>,
 }
 
 fn default_models_dir() -> PathBuf {
@@ -53,6 +58,8 @@ fn parse(args: &[String]) -> Result<Opts> {
         rate: None,
         device: Device::Auto,
         models: default_models_dir(),
+        tag: None,
+        limit: None,
     };
     let mut i = 0;
     let val = |i: &mut usize| -> Result<String> {
@@ -94,7 +101,14 @@ fn parse(args: &[String]) -> Result<Opts> {
                 o.device = Device::parse(&v).with_context(|| format!("unknown device '{v}'"))?
             }
             "--models" => o.models = val(&mut i)?.into(),
-            "--recipe" => o.req.recipe = Some(serde_json::from_str(&val(&mut i)?).context("bad --recipe JSON")?),
+            "--tag" => o.tag = Some(val(&mut i)?),
+            "--limit" => o.limit = Some(val(&mut i)?.parse().context("--limit takes a number")?),
+            "--recipe" => {
+                // inline JSON, or @path to read it from a file (robust against shell quoting)
+                let v = val(&mut i)?;
+                let json = match v.strip_prefix('@') { Some(path) => std::fs::read_to_string(path).with_context(|| format!("read recipe file {path}"))?, None => v };
+                o.req.recipe = Some(serde_json::from_str(&json).context("bad --recipe JSON")?);
+            }
             s if s.starts_with('-') => bail!("unknown option {s}\n\n{HELP}"),
             s => o.inputs.push(s.into()),
         }
@@ -180,6 +194,57 @@ fn sdr(reference: &Stereo, estimate: &Stereo) -> f64 {
         }
     }
     10.0 * (num / den).log10()
+}
+
+/// Research benchmark: separate every track of a MUSDB-style dataset with one configuration and save
+/// the raw estimates (32-bit float, no limiting or normalisation: scoring needs the model's own output)
+/// plus a run.json with the configuration, the machine and per-track timings. The first track includes
+/// model loading ("cold"); warm real-time factors are reported separately.
+fn bench_cmd(o: Opts) -> Result<()> {
+    let root = o.inputs.first().context("bench needs a dataset folder")?;
+    let out = o.out.clone().context("bench needs -o <run-dir>")?;
+    let mut tracks: Vec<PathBuf> = std::fs::read_dir(root)?.flatten().map(|e| e.path()).filter(|p| p.join("mixture.wav").exists()).collect();
+    tracks.sort();
+    if let Some(n) = o.limit { tracks.truncate(n); }
+    if tracks.is_empty() { bail!("no tracks with mixture.wav in {}", root.display()); }
+    std::fs::create_dir_all(&out)?;
+    let cancel = AtomicBool::new(false);
+    let quiet = |_: Progress| {};
+    let mut engine = Engine::new(o.models.clone(), o.device);
+    engine.ensure_models(&o.req, &quiet, &cancel)?;
+    let mut rows = Vec::new();
+    for (k, t) in tracks.iter().enumerate() {
+        let name = t.file_name().and_then(|s| s.to_str()).unwrap_or("track").to_string();
+        let dec = audio::decode(&t.join("mixture.wav"))?;
+        let mix = audio::resample(&dec.audio, dec.rate, SR)?;
+        let secs_audio = mix[0].len() as f64 / SR as f64;
+        let t0 = Instant::now();
+        let stems = engine.separate(&mix, &o.req, &quiet, &cancel)?;
+        let secs = t0.elapsed().as_secs_f64();
+        let dir = out.join(&name);
+        for s in &stems {
+            let id = match s.id.as_str() { "instrumental" | "music" => "accompaniment".to_string(), other => other.to_string() };
+            audio::write(&dir.join(format!("{id}.wav")), &s.audio, SR, audio::Format::Wav32f)?;
+        }
+        eprintln!("[{}/{}] {name}: {:.2} s for {:.1} s of audio ({:.2}× real time){}", k + 1, tracks.len(), secs, secs_audio, secs_audio / secs, if k == 0 { ", cold" } else { "" });
+        rows.push(serde_json::json!({ "track": name, "audio_seconds": secs_audio, "compute_seconds": secs, "cold": k == 0,
+            "stems": stems.iter().map(|s| s.id.clone()).collect::<Vec<_>>() }));
+    }
+    let warm: Vec<f64> = rows.iter().filter(|r| !r["cold"].as_bool().unwrap_or(false)).map(|r| r["audio_seconds"].as_f64().unwrap() / r["compute_seconds"].as_f64().unwrap()).collect();
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|c| c.lines().find(|l| l.starts_with("model name")).map(|l| l.split(':').nth(1).unwrap_or("").trim().to_string()))
+        .or_else(|| std::env::var("PROCESSOR_IDENTIFIER").ok()).unwrap_or_default();
+    let warm_median = { let mut w = warm.clone(); w.sort_by(|a, b| a.partial_cmp(b).unwrap()); if w.is_empty() { serde_json::Value::Null } else { serde_json::json!(w[w.len() / 2]) } };
+    let run = serde_json::json!({
+        "tag": o.tag.clone().unwrap_or_else(|| format!("{:?}", o.req.quality).to_lowercase()),
+        "request": serde_json::to_value(&o.req).unwrap_or_default(),
+        "backend": engine.backend.to_string(), "cpu": cpu, "threads": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+        "engine_version": env!("CARGO_PKG_VERSION"), "dataset": root.display().to_string(), "tracks": rows,
+        "warm_realtime_factor_median": warm_median,
+    });
+    std::fs::write(out.join("run.json"), serde_json::to_string_pretty(&run)?)?;
+    let speed = match run["warm_realtime_factor_median"].as_f64() { Some(v) => format!("warm median {v:.2}× real time"), None => "speed n/a: only a cold run".to_string() };
+    eprintln!("\n✓ {} tracks → {} (backend {}, {speed})", tracks.len(), out.display(), engine.backend);
+    Ok(())
 }
 
 fn eval_cmd(o: Opts) -> Result<()> {
@@ -274,11 +339,23 @@ fn lyrics_cmd(o: Opts) -> Result<()> {
         let d = audio::decode(f)?;
         let a = audio::resample(&d.audio, d.rate, SR)?;
         let t = std::time::Instant::now();
-        let ly = contour_engine::whisper::transcribe(&a, &o.models, None, &|_| {}, &|| false)?;
+        // the encoder runs on the chosen device (GPU when asked), the decoder on the CPU, as in the app
+        let ly = contour_engine::whisper::transcribe_streaming(&a, &o.models, None, o.device, &|_| {}, &|| false, &|_| {})?;
         eprintln!("{} [{}] {:.1}s", f.display(), ly.language, t.elapsed().as_secs_f32());
         for l in &ly.lines {
             let words: Vec<String> = l.words.iter().map(|w| format!("{}@{:.2}", w.text, w.start)).collect();
             eprintln!("   [{:5.2} → {:5.2}] {}   ({})", l.start, l.end, l.text, words.join(" "));
+        }
+        // research: with -o, one JSON per track (named after the track's folder) with line spans and word timings
+        if let Some(dir) = &o.out {
+            let track = f.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("track");
+            std::fs::create_dir_all(dir)?;
+            let j = serde_json::json!({
+                "language": ly.language,
+                "lines": ly.lines.iter().map(|l| [l.start, l.end]).collect::<Vec<_>>(),
+                "words": ly.lines.iter().flat_map(|l| l.words.iter().map(|w| serde_json::json!([w.start, w.end, w.text]))).collect::<Vec<_>>(),
+            });
+            std::fs::write(dir.join(format!("{track}.json")), serde_json::to_string(&j)?)?;
         }
     }
     Ok(())
@@ -309,7 +386,14 @@ fn fxcheck(dir: &str) -> Result<()> {
         gate: -40.0, lowcut: 90.0, eq_low: -3.0, eq_mid: 4.0, eq_mid_f: 2500.0, eq_high: 3.0, deess: 0.6,
         comp: -24.0, comp_ratio: 5.0, comp_attack: 5.0, comp_release: 90.0, comp_makeup: 6.0,
         drive: 0.4, chorus: 0.5, delay_ms: 180.0, delay_fb: 0.45, delay_mix: 0.3,
+        ..Default::default()
     }))?;
+    // the creative effects, all at once
+    write("creative.f32", &fx::process_stem(&sig, &fx::FxParams {
+        filter: -0.45, phaser: 0.6, flanger: 0.5, tremolo: 0.6, trem_hz: 5.0, autopan: 0.7, crush: 0.35, wobble: 0.5,
+        delay_ms: 150.0, delay_fb: 0.5, delay_mix: 0.3, delay_pong: 1.0, ..Default::default()
+    }))?;
+    write("highpass.f32", &fx::process_stem(&sig, &fx::FxParams { filter: 0.6, ..Default::default() }))?;
     write("reverb.f32", &fx::reverb(&sig))?;
     write("limit.f32", &fx::limit(&sig, false))?;
     eprintln!("wrote fxcheck files to {dir}");
@@ -348,6 +432,7 @@ fn main() {
     let res = match args.first().map(|s| s.as_str()) {
         Some("separate") => parse(&args[1..]).and_then(separate_cmd),
         Some("eval") => parse(&args[1..]).and_then(eval_cmd),
+        Some("bench") => parse(&args[1..]).and_then(bench_cmd),
         Some("models") => parse(&args[1..]).and_then(models_cmd),
         Some("mashup") => parse(&args[1..]).and_then(mashup_cmd),
         Some("lyrics") => parse(&args[1..]).and_then(lyrics_cmd),
