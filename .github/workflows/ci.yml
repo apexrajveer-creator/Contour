@@ -46,3 +46,7 @@ jobs:
         run: ./scripts/fetch-tools.ps1
       - name: Check the desktop app
         run: cargo check -p contour
+
+# Least privilege for the GITHUB_TOKEN (added by Siidekick). Grant more per job if one needs it.
+permissions:
+  contents: read
